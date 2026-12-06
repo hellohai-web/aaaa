@@ -273,6 +273,7 @@ jobs:
           import android.view.accessibility.AccessibilityEvent
           import android.view.accessibility.AccessibilityNodeInfo
           import android.widget.Button
+          import android.widget.FrameLayout
           import android.widget.LinearLayout
           import android.widget.TextView
           import kotlin.random.Random
@@ -294,6 +295,9 @@ jobs:
                   val label: String, val text: String, val id: String,
                   val clickable: Boolean, val r: Rect, val node: AccessibilityNodeInfo
               )
+
+              /** Satu klik yang user rakam: signature view (id + label) dan kedudukan relatif skrin. */
+              private class RecStep(val id: String, val label: String, val fx: Float, val fy: Float, val inList: Boolean)
 
               companion object {
                   private const val TAG = "TTBB"
@@ -376,6 +380,15 @@ jobs:
               private var marker: View? = null            // bulatan 'clicker' yang user letak kat Followers
               private var navBtn: Button? = null
 
+              // rakam gerak (macro): user buat 1 block penuh, app belajar view sebenar
+              private var recording = false
+              private var captureView: View? = null
+              private val recSteps = ArrayList<RecStep>()
+              private var recOpen: RecStep? = null
+              private var recMenu: RecStep? = null
+              private var recConfirm: RecStep? = null
+              private var recOpenInList = false
+
               private var sinceRest = 0
               private var stuckRow = 0
               private var target: String? = null
@@ -393,6 +406,7 @@ jobs:
                   val p = getSharedPreferences("cfg", MODE_PRIVATE)
                   speed = Speed.values().getOrElse(p.getInt("speed2", 1)) { Speed.TURBO }
                   useList = p.getBoolean("useList", true)
+                  loadRecs()
                   buildPanel()
               }
 
@@ -410,7 +424,7 @@ jobs:
                   if (e.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
                   when {
                       pkg in TIKTOK -> {
-                          panel?.visibility = View.VISIBLE
+                          if (!recording) panel?.visibility = View.VISIBLE
                           if (running) kick() else refreshMode()
                       }
                       pkg == packageName || pkg.contains("systemui") || pkg.contains("inputmethod") -> Unit
@@ -425,6 +439,7 @@ jobs:
                   handler.removeCallbacksAndMessages(null)
                   panel?.let { runCatching { wm.removeView(it) } }
                   marker?.let { runCatching { wm.removeView(it) } }
+                  captureView?.let { runCatching { wm.removeView(it) } }
                   super.onDestroy()
               }
 
@@ -492,6 +507,10 @@ jobs:
                   navBtn = smallBtn("Set klik Followers") { if (running) setStatus("Stop dulu, baru set klik") else toggleMarker() }
                   ctrlRow4.addView(navBtn)
                   root.addView(ctrlRow4)
+                  val ctrlRow5 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  ctrlRow5.addView(smallBtn("Rakam gerak") { if (running) setStatus("Stop dulu, baru rakam") else startRecording() })
+                  ctrlRow5.addView(smallBtn("Padam rakaman") { if (running) setStatus("Stop dulu") else clearRecs() })
+                  root.addView(ctrlRow5)
                   refreshSpeedBtns(); refreshMode()
 
                   val lp = WindowManager.LayoutParams(
@@ -685,6 +704,14 @@ jobs:
                       val u = norm(cand.text)
                       done.add(u)
                       if (listRowId.isEmpty() && cand.id.isNotEmpty()) listRowId = cand.id
+                      if (recOpenInList) {
+                          // butang menu yang dirakam memang kat baris senarai: terus guna More baris sasaran
+                          target = u; targetRect = Rect(cand.r); failedScrolls = 0
+                          rowTapAt = now() - 2000L; rowRetries = 0
+                          setStatus("Buka menu @$u" + tail())
+                          setStage(Stage.OPEN); gap()
+                          return
+                      }
                       if (clickNode(cand.node)) {
                           target = u; targetRect = Rect(cand.r); failedScrolls = 0
                           rowTapAt = now(); rowRetries = 0
@@ -798,7 +825,8 @@ jobs:
 
               // ---------- MENU (cari Block dalam sheet) ----------
               private fun menuStage(snap: List<Nd>) {
-                  val blocks = snap.filter { isBlockLabel(it.label) }
+                  val lm = findRec(snap, recMenu)
+                  val blocks = if (lm != null) listOf(lm) else snap.filter { isBlockLabel(it.label) }
                   if (blocks.isNotEmpty()) {
                       val b = blocks.first()
                       press(b.node)
@@ -831,7 +859,9 @@ jobs:
                   val blocks = snap.filter { isBlockLabel(it.label) }
                   val lbr = lastBlockRect
                   // butang Block pada dialog = yang BUKAN kat tempat item menu tadi
-                  val fresh = blocks.filter { lbr == null || !lbr.contains(it.r.centerX(), it.r.centerY()) }
+                  val lc = findRec(snap, recConfirm)
+                  val fresh0 = blocks.filter { lbr == null || !lbr.contains(it.r.centerX(), it.r.centerY()) }
+                  val fresh = if (lc != null && (lbr == null || !lbr.contains(lc.r.centerX(), lc.r.centerY()))) listOf(lc) else fresh0
                   if (fresh.isNotEmpty()) {
                       press(fresh.last().node)
                       setStatus("Confirm Block @$target")
@@ -878,7 +908,7 @@ jobs:
 
               // ---------- BACK ----------
               private fun backStage() {
-                  performGlobalAction(GLOBAL_ACTION_BACK)
+                  backIfNeeded()
                   setStage(Stage.LIST); awaitingList = true
                   gap()
                   if (useList && pending.isEmpty()) { stopRun("Siap semua dalam list"); return }
@@ -909,6 +939,10 @@ jobs:
                * butang paling kanan di bar atas.
                */
               private fun findOpener(snap: List<Nd>, allowFallback: Boolean): Nd? {
+                  if (!recOpenInList) {
+                      val learned = findRec(snap, recOpen)
+                      if (learned != null) return learned
+                  }
                   val dm = resources.displayMetrics
                   val h = dm.heightPixels; val w = dm.widthPixels
                   val byLabel = snap.filter { it.label in OPENER && it.r.centerY() < h * 0.28 }
@@ -952,8 +986,10 @@ jobs:
                       hops++
                   }
                   val mid = tn.r.centerY()
+                  val ro = recOpen
+                  val roId = if (recOpenInList && ro != null) ro.id else ""
                   return snap.filter {
-                      (it.label in ROW_MORE || it.label.contains("more")) &&
+                      (it.label in ROW_MORE || it.label.contains("more") || (roId.isNotEmpty() && it.id == roId)) &&
                           it.r.centerX() > w * 0.55f && it.r.centerY() in top..bottom
                   }.minByOrNull { Math.abs(it.r.centerY() - mid) }
               }
@@ -1064,6 +1100,143 @@ jobs:
                       navBtn?.text = "Set klik Followers"
                       setStatus("Klik Followers disimpan ($cx,$cy)")
                   }
+              }
+
+              private fun backIfNeeded() {
+                  val root = rootInActiveWindow
+                  val onList = recOpenInList && root != null && isListScreen(snapshot(root))
+                  if (!onList) performGlobalAction(GLOBAL_ACTION_BACK)
+              }
+
+              // ---------- rakam gerak ----------
+              /** Cari view yang sepadan dengan klik rakaman (id + label), pilih yang paling dekat kedudukan asal. */
+              private fun findRec(snap: List<Nd>, rec: RecStep?): Nd? {
+                  if (rec == null) return null
+                  if (rec.id.isEmpty() && rec.label.isEmpty()) return null
+                  val dm = resources.displayMetrics
+                  val cx = rec.fx * dm.widthPixels
+                  val cy = rec.fy * dm.heightPixels
+                  return snap.filter {
+                      (rec.id.isEmpty() || it.id == rec.id) && (rec.label.isEmpty() || it.label == rec.label)
+                  }.minByOrNull { Math.abs(it.r.centerX() - cx) + Math.abs(it.r.centerY() - cy) }
+              }
+
+              private fun encRec(r: RecStep): String = r.id + "\t" + r.label + "\t" + r.fx + "\t" + r.fy + "\t" + r.inList
+
+              private fun decRec(s: String?): RecStep? {
+                  if (s.isNullOrEmpty()) return null
+                  val a = s.split("\t")
+                  if (a.size < 5) return null
+                  return try { RecStep(a[0], a[1], a[2].toFloat(), a[3].toFloat(), a[4] == "true") } catch (e: Exception) { null }
+              }
+
+              private fun loadRecs() {
+                  val p = getSharedPreferences("cfg", MODE_PRIVATE)
+                  recOpen = decRec(p.getString("rec_open", null))
+                  recMenu = decRec(p.getString("rec_menu", null))
+                  recConfirm = decRec(p.getString("rec_confirm", null))
+                  recOpenInList = recOpen?.inList == true
+              }
+
+              private fun clearRecs() {
+                  getSharedPreferences("cfg", MODE_PRIVATE).edit().remove("rec_open").remove("rec_menu").remove("rec_confirm").apply()
+                  loadRecs()
+                  setStatus("Rakaman dipadam. App guna pengesan biasa")
+              }
+
+              private fun startRecording() {
+                  if (recording) return
+                  recSteps.clear()
+                  recording = true
+                  panel?.visibility = View.GONE
+                  val box = FrameLayout(this)
+                  val bar = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setPadding(dp(10), dp(8), dp(10), dp(8))
+                      background = GradientDrawable().apply { setColor(Color.argb(235, 28, 28, 28)); cornerRadius = dp(14).toFloat() }
+                  }
+                  val info = TextView(this).apply {
+                      setTextColor(Color.WHITE); textSize = 12f; maxWidth = dp(200)
+                      text = "REKOD: buat 1 block penuh macam biasa (baris, menu, Block, confirm), lepas tu tekan Siap"
+                  }
+                  val done = smallBtn("Siap") { stopRecording(true) }
+                  val cancel = smallBtn("Batal") { stopRecording(false) }
+                  bar.addView(info); bar.addView(done); bar.addView(cancel)
+                  box.addView(bar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(40) })
+                  val lp = WindowManager.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
+                  )
+                  var dx = 0f; var dy = 0f; var t0 = 0L
+                  box.setOnTouchListener { _, ev ->
+                      when (ev.action) {
+                          MotionEvent.ACTION_DOWN -> { dx = ev.rawX; dy = ev.rawY; t0 = ev.eventTime; true }
+                          MotionEvent.ACTION_UP -> { forwardTouch(box, lp, dx, dy, ev.rawX, ev.rawY, ev.eventTime - t0); true }
+                          else -> true
+                      }
+                  }
+                  wm.addView(box, lp)
+                  captureView = box
+                  setStatus("Rakam...")
+              }
+
+              /** Overlay tangkap sentuhan user: rekod kalau tap, lepas tu hantar semula sentuhan yang sama ke TikTok. */
+              private fun forwardTouch(box: View, lp: WindowManager.LayoutParams, x0: Float, y0: Float, x1: Float, y1: Float, dur: Long) {
+                  val moved = Math.hypot((x1 - x0).toDouble(), (y1 - y0).toDouble()) > dp(12)
+                  if (!moved) onRecTap(x1, y1)
+                  lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                  runCatching { wm.updateViewLayout(box, lp) }
+                  handler.postDelayed({
+                      val p = Path()
+                      p.moveTo(x0, y0)
+                      if (moved) p.lineTo(x1, y1)
+                      val d = if (moved) dur.coerceIn(80L, 800L) else 50L
+                      val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0L, d)).build()
+                      val ok = dispatchGesture(g, object : AccessibilityService.GestureResultCallback() {
+                          override fun onCompleted(gestureDescription: GestureDescription?) { restoreTouch(box, lp) }
+                          override fun onCancelled(gestureDescription: GestureDescription?) { restoreTouch(box, lp) }
+                      }, null)
+                      if (!ok) restoreTouch(box, lp)
+                  }, 70L)
+              }
+
+              private fun restoreTouch(box: View, lp: WindowManager.LayoutParams) {
+                  lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                  if (captureView != null) runCatching { wm.updateViewLayout(box, lp) }
+              }
+
+              /** Tap user: cari view paling kecil kat titik tu (sebelum skrin berubah) dan simpan signature dia. */
+              private fun onRecTap(x: Float, y: Float) {
+                  val root = rootInActiveWindow
+                  val snap: List<Nd> = if (root != null) snapshot(root) else ArrayList()
+                  val hit = snap.filter { it.r.contains(x.toInt(), y.toInt()) && (it.label.isNotEmpty() || it.clickable) }
+                      .minByOrNull { it.r.width().toLong() * it.r.height() }
+                  val dm = resources.displayMetrics
+                  val usernames = snap.count { it.text.isNotBlank() && BotDetector.looksLikeUsername(it.text) }
+                  recSteps.add(RecStep(hit?.id ?: "", hit?.label ?: "", x / dm.widthPixels, y / dm.heightPixels, usernames >= 4))
+                  setStatus("Rakam: ${recSteps.size} klik (" + (hit?.label ?: "?") + ")")
+              }
+
+              private fun stopRecording(save: Boolean) {
+                  recording = false
+                  captureView?.let { runCatching { wm.removeView(it) } }
+                  captureView = null
+                  panel?.visibility = View.VISIBLE
+                  if (!save) { setStatus("Rakaman dibatalkan"); return }
+                  val steps = ArrayList(recSteps)
+                  val bi = steps.indices.filter { isBlockLabel(steps[it].label) }
+                  if (bi.isEmpty()) { setStatus("Rakaman takde tekan Block. Cuba rakam semula"); return }
+                  val menuIdx = bi[0]
+                  val opener = if (menuIdx > 0) steps[menuIdx - 1] else null
+                  val confirm = if (bi.size > 1) steps[bi[1]] else null
+                  val ed = getSharedPreferences("cfg", MODE_PRIVATE).edit()
+                  if (opener != null && (opener.id.isNotEmpty() || opener.label.isNotEmpty())) ed.putString("rec_open", encRec(opener)) else ed.remove("rec_open")
+                  ed.putString("rec_menu", encRec(steps[menuIdx]))
+                  if (confirm != null) ed.putString("rec_confirm", encRec(confirm)) else ed.remove("rec_confirm")
+                  ed.apply()
+                  loadRecs()
+                  setStatus("Rakaman disimpan. Menu: '" + steps[menuIdx].label + "'" + (if (opener != null) ", buka: '" + opener.label + "'" else ""))
               }
 
               /** TikTok tak ada kat depan (keluar app / notifikasi / panggilan): tunggu, lepas tu buka semula. */
