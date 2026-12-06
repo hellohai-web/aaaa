@@ -124,11 +124,15 @@ jobs:
           cat > ttb/app/src/main/java/com/ttbotblocker/Speed.kt <<'TTB_EOF'
           package com.ttbotblocker
 
-          /** Tiga mod speed. Delay antara setiap langkah dirandom antara min-max supaya tak nampak robotik. */
-          enum class Speed(val label: String, val minMs: Long, val maxMs: Long) {
-              SLOW("Slow", 3500, 6000),     // paling selamat
-              NORMAL("Normal", 1800, 3200),
-              FAST("Fast", 900, 1600)       // risiko TikTok limit akaun lebih tinggi
+          /**
+           * Mod speed. minMs-maxMs = jeda antara setiap langkah (dirandom).
+           * breakEvery/breakMs = rehat sekejap selepas N akaun di-block, supaya TikTok tak nampak terlalu laju.
+           */
+          enum class Speed(val label: String, val minMs: Long, val maxMs: Long, val breakEvery: Int, val breakMs: Long) {
+              SLOW("Slow", 3500, 6000, 30, 60_000),      // paling selamat
+              NORMAL("Normal", 1800, 3200, 50, 30_000),
+              FAST("Fast", 700, 1200, 80, 20_000),
+              TURBO("Turbo", 300, 550, 120, 20_000)      // paling laju, risiko kena limit paling tinggi
           }
           TTB_EOF
           mkdir -p ttb/app/src/main/java/com/ttbotblocker
@@ -232,6 +236,7 @@ jobs:
           import android.graphics.drawable.GradientDrawable
           import android.os.Handler
           import android.os.Looper
+          import android.os.SystemClock
           import android.util.Log
           import android.view.Gravity
           import android.view.MotionEvent
@@ -271,7 +276,9 @@ jobs:
               private var stageTicks = 0
               private var target: String? = null
               private var blocked = 0
-              private var failedScrolls = 0
+              private var failStart = 0L
+              private var stageStart = 0L
+              private var pauseUntil = 0L
               private val done = HashSet<String>()
 
               // ---------- lifecycle ----------
@@ -345,7 +352,7 @@ jobs:
                   val lp = WindowManager.LayoutParams(
                       ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                       WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON, PixelFormat.TRANSLUCENT
                   ).apply { gravity = Gravity.TOP or Gravity.START; x = dp(8); y = dp(120) }
 
                   var sx = 0f; var sy = 0f; var ox = 0; var oy = 0
@@ -373,7 +380,7 @@ jobs:
 
               // ---------- run loop ----------
               private fun startRun() {
-                  done.clear(); blocked = 0; failedScrolls = 0; target = null
+                  done.clear(); blocked = 0; failStart = 0L; pauseUntil = 0L; target = null
                   setStage(Stage.LIST_CHECK)
                   running = true
                   startBtn?.text = "Stop"
@@ -396,14 +403,21 @@ jobs:
                   }
               }
 
-              private fun setStage(s: Stage) { stage = s; stageTicks = 0 }
+              private fun setStage(s: Stage) { stage = s; stageTicks = 0; stageStart = SystemClock.uptimeMillis() }
 
               private fun step() {
+                  val now = SystemClock.uptimeMillis()
+                  if (now < pauseUntil) {
+                      setStatus("Rehat ${(pauseUntil - now) / 1000}s | blocked: $blocked")
+                      return
+                  }
                   val root = rootInActiveWindow ?: run { setStatus("Menunggu..."); return }
                   if (root.packageName?.toString() !in TIKTOK) { setStatus("Buka TikTok > Followers"); return }
                   stageTicks++
 
-                  if (stage != Stage.LIST && stage != Stage.LIST_CHECK && stageTicks > (if (stage == Stage.MENU) 8 else 5)) {
+                  val base = maxOf(6000L, speed.maxMs * 4)
+                  val stuckLimit = if (stage == Stage.MENU) base * 3 / 2 else base
+                  if (stage != Stage.LIST && stage != Stage.LIST_CHECK && now - stageStart > stuckLimit) {
                       setStatus("Skip @$target (tersangkut)")
                       performGlobalAction(GLOBAL_ACTION_BACK)
                       setStage(Stage.LIST_CHECK); return
@@ -422,7 +436,7 @@ jobs:
               private fun listCheck(root: AccessibilityNodeInfo) {
                   val names = ArrayList<Pair<String, AccessibilityNodeInfo>>()
                   collect(root, names)
-                  if (names.size >= 3 || stageTicks >= 4) setStage(Stage.LIST)
+                  if (names.size >= 3 || (stageTicks >= 4 && SystemClock.uptimeMillis() - stageStart > 2000)) setStage(Stage.LIST)
                   else performGlobalAction(GLOBAL_ACTION_BACK)
               }
 
@@ -437,7 +451,7 @@ jobs:
                       val u = cand.first.removePrefix("@").lowercase()
                       done.add(u)
                       if (clickNode(cand.second)) {
-                          target = u; failedScrolls = 0
+                          target = u; failStart = 0L
                           setStatus("Buka @$u | blocked: $blocked")
                           setStage(Stage.PROFILE)
                       }
@@ -445,10 +459,12 @@ jobs:
                   }
                   val list = findNode(root) { it.isScrollable }
                   if (list?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) == true) {
-                      failedScrolls = 0
+                      failStart = 0L
                       setStatus("Scan: ${names.size} nama, ${names.count { BotDetector.isBot(it.first) }} bot | blocked: $blocked")
-                  } else if (++failedScrolls >= 3) {
-                      stopRun("Siap (hujung senarai)")
+                  } else {
+                      val t = SystemClock.uptimeMillis()
+                      if (failStart == 0L) failStart = t
+                      else if (t - failStart > maxOf(6000L, speed.maxMs * 2)) stopRun("Siap (hujung senarai)")
                   }
               }
 
@@ -463,7 +479,7 @@ jobs:
                           (SHARE_WORDS.any { l.contains(it) } || l in MORE_DESCS)
                   }
                   // 2) fallback: ikon boleh-klik paling kanan kat atas skrin
-                  if (btn == null && stageTicks >= 2) btn = rightmostTopButton(root, topLimit)
+                  if (btn == null && SystemClock.uptimeMillis() - stageStart > 2500) btn = rightmostTopButton(root, topLimit)
                   if (btn != null && clickNode(btn)) {
                       setStatus("@$target: buka menu share")
                       setStage(Stage.MENU)
@@ -533,6 +549,7 @@ jobs:
               private fun finishBlock() {
                   blocked++
                   setStatus("Blocked @$target | total: $blocked")
+                  if (blocked % speed.breakEvery == 0) pauseUntil = SystemClock.uptimeMillis() + speed.breakMs
                   setStage(Stage.RETURN)
               }
 
