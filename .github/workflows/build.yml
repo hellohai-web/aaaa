@@ -16,17 +16,756 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Accept Android SDK licenses
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+      - name: Accept Android SDK licenses and install platform
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" > /dev/null || true
+
+      - name: Generate project files (self-contained, tak bergantung pada folder repo)
+        run: |
+          rm -rf proj
+          mkdir -p proj
+          cat > proj/settings.gradle.kts <<'TTBB_EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "TTBotBlocker"
+          include(":app")
+          TTBB_EOF
+          cat > proj/build.gradle.kts <<'TTBB_EOF'
+          plugins {
+              id("com.android.application") version "8.9.1" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          TTBB_EOF
+          cat > proj/gradle.properties <<'TTBB_EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          kotlin.code.style=official
+          android.suppressUnsupportedCompileSdk=36
+          TTBB_EOF
+          mkdir -p proj/app
+          cat > proj/app/build.gradle.kts <<'TTBB_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.ttbotblocker"
+              compileSdk = 36   // kalau Android Studio ada API 37 (Android 17), naikkan nombor ni
+
+              defaultConfig {
+                  applicationId = "com.ttbotblocker"
+                  minSdk = 26
+                  targetSdk = 36
+                  versionCode = 2
+                  versionName = "0.2.0"
+              }
+              buildTypes { release { isMinifyEnabled = false } }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          TTBB_EOF
+          mkdir -p proj/app/src/main
+          cat > proj/app/src/main/AndroidManifest.xml <<'TTBB_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="false"
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.DeviceDefault.Light">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".BotBlockerService"
+                      android:exported="false"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_service_config" />
+                  </service>
+              </application>
+          </manifest>
+          TTBB_EOF
+          mkdir -p proj/app/src/main/res/values
+          cat > proj/app/src/main/res/values/strings.xml <<'TTBB_EOF'
+          <resources>
+              <string name="app_name">TT Bot Blocker</string>
+              <string name="service_desc">Baca skrin TikTok dan tekan butang Block untuk akaun bot/fake yang dikesan, bila kau tekan Start.</string>
+          </resources>
+          TTBB_EOF
+          mkdir -p proj/app/src/main/res/xml
+          cat > proj/app/src/main/res/xml/accessibility_service_config.xml <<'TTBB_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagReportViewIds|flagIncludeNotImportantViews"
+              android:canRetrieveWindowContent="true"
+              android:canPerformGestures="true"
+              android:notificationTimeout="100"
+              android:description="@string/service_desc" />
+          TTBB_EOF
+          mkdir -p proj/app/src/main/java/com/ttbotblocker
+          cat > proj/app/src/main/java/com/ttbotblocker/Speed.kt <<'TTBB_EOF'
+          package com.ttbotblocker
+
+          /**
+           * Empat mod speed. Delay antara langkah dirandom antara min-max supaya tak nampak robotik.
+           * restEvery/restSec = rehat automatik tiap N akaun supaya TikTok tak limit akaun kau.
+           */
+          enum class Speed(val label: String, val minMs: Long, val maxMs: Long, val restEvery: Int, val restSec: Int) {
+              SLOW("Slow", 3500, 6000, 30, 60),     // paling selamat
+              NORMAL("Normal", 1800, 3200, 60, 30),
+              FAST("Fast", 900, 1600, 100, 20),     // risiko TikTok limit lebih tinggi
+              TURBO("Turbo", 300, 550, 120, 20)     // paling laju, risiko limit paling tinggi
+          }
+          TTBB_EOF
+          mkdir -p proj/app/src/main/java/com/ttbotblocker
+          cat > proj/app/src/main/java/com/ttbotblocker/Targets.kt <<'TTBB_EOF'
+          package com.ttbotblocker
+
+          import android.content.Context
+          import java.io.File
+
+          /** Simpan list username yang di-upload + progress (siapa dah di-block) dalam fail dalaman app. */
+          object Targets {
+              private val validRe = Regex("^[a-z0-9._]{1,30}$")
+              private val splitRe = Regex("[\\s,;]+")
+
+              private fun file(c: Context, name: String) = File(c.filesDir, name)
+
+              /** Baca teks .txt. Baris bermula '#' (header export) diabaikan. @ di depan dibuang, huruf kecil, buang duplicate. */
+              fun parse(text: String): LinkedHashSet<String> {
+                  val out = LinkedHashSet<String>()
+                  for (line in text.lineSequence()) {
+                      val s = line.trim()
+                      if (s.isEmpty() || s.startsWith("#")) continue
+                      for (tok in s.split(splitRe)) {
+                          val u = tok.removePrefix("@").lowercase()
+                          if (validRe.matches(u)) out.add(u)
+                      }
+                  }
+                  return out
+              }
+
+              fun save(c: Context, list: Set<String>) {
+                  file(c, "targets.txt").writeText(list.joinToString("\n"))
+                  clearDone(c)   // list baru = progress baru
+              }
+
+              fun load(c: Context): LinkedHashSet<String> {
+                  val f = file(c, "targets.txt")
+                  return if (f.exists()) parse(f.readText()) else LinkedHashSet()
+              }
+
+              fun clearList(c: Context) {
+                  file(c, "targets.txt").delete()
+                  clearDone(c)
+              }
+
+              fun loadDone(c: Context): HashSet<String> {
+                  val f = file(c, "done.txt")
+                  return if (f.exists()) HashSet(f.readLines().map { it.trim() }.filter { it.isNotEmpty() }) else HashSet()
+              }
+
+              fun appendDone(c: Context, u: String) { file(c, "done.txt").appendText(u + "\n") }
+
+              fun clearDone(c: Context) { file(c, "done.txt").delete() }
+          }
+          TTBB_EOF
+          mkdir -p proj/app/src/main/java/com/ttbotblocker
+          cat > proj/app/src/main/java/com/ttbotblocker/BotDetector.kt <<'TTBB_EOF'
+          package com.ttbotblocker
+
+          /** Heuristik username bot/fake. Skor >= threshold dikira bot. Ubah ikut keperluan. */
+          object BotDetector {
+              private val userRe = Regex("^[A-Za-z0-9._]{3,30}$")
+              private val spamWords = listOf(
+                  "promo", "giveaway", "crypto", "forex", "invest", "earnmoney", "freegift",
+                  "cashapp", "sugar", "slot", "casino", "judi", "togel", "onlyfans"
+              )
+
+              fun looksLikeUsername(s: String) = userRe.matches(s.removePrefix("@"))
+
+              fun score(raw: String): Int {
+                  val u = raw.removePrefix("@").lowercase()
+                  val digits = u.count { it.isDigit() }
+                  val letters = u.count { it.isLetter() }
+                  var s = 0
+                  if (Regex("^user\\d{5,}$").matches(u)) s += 5                 // user1234567
+                  if (Regex("^[a-z]+\\d{8,}$").matches(u)) s += 3               // nama + 8 digit atau lebih
+                  else if (Regex("^[a-z._]+\\d{5,7}$").matches(u)) s += 2
+                  if (u.length >= 8 && digits.toDouble() / u.length >= 0.6) s += 3
+                  if (u.length >= 8 && letters >= 8 && u.none { it in "aeiou" }) s += 2   // huruf rawak tanpa vokal
+                  if (u.length >= 22) s += 1
+                  if (Regex("[._]{2,}").containsMatchIn(u)) s += 1
+                  if (spamWords.any { u.contains(it) }) s += 2
+                  return s
+              }
+
+              fun isBot(raw: String, threshold: Int = 3) = looksLikeUsername(raw) && score(raw) >= threshold
+          }
+          TTBB_EOF
+          mkdir -p proj/app/src/main/java/com/ttbotblocker
+          cat > proj/app/src/main/java/com/ttbotblocker/BotBlockerService.kt <<'TTBB_EOF'
+          package com.ttbotblocker
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.graphics.Color
+          import android.graphics.Path
+          import android.graphics.PixelFormat
+          import android.graphics.Rect
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.util.Log
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import kotlin.random.Random
+
+          class BotBlockerService : AccessibilityService() {
+
+              private enum class Stage { LIST, PROFILE, MENU, CONFIRM, RETURN, LIST_CHECK }
+
+              companion object {
+                  private const val TAG = "TTBB"
+                  // TikTok global + versi Asia (Malaysia guna trill)
+                  private val TIKTOK = setOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill")
+                  private val MORE_DESCS = setOf("more", "more options", "lagi", "pilihan", "options", "menu")
+                  private val BLOCK_WORDS = listOf("block", "sekat")
+                  private const val POLL_MS = 200L          // semak skrin tiap 200ms bila tengah tunggu butang keluar
+                  private const val STUCK_MS = 7000L        // skip akaun kalau satu langkah tersangkut lebih lama
+                  private const val CONFIRM_WAIT_MS = 500L  // bagi dialog confirm sempat keluar
+                  private const val END_SCROLLS = 5         // berapa kali scroll tak berubah = hujung senarai
+              }
+
+              private val handler = Handler(Looper.getMainLooper())
+              private lateinit var wm: WindowManager
+              private var panel: LinearLayout? = null
+              private var panelLp: WindowManager.LayoutParams? = null
+              private var statusView: TextView? = null
+              private var startBtn: Button? = null
+              private var modeBtn: Button? = null
+              private val speedBtns = mutableMapOf<Speed, Button>()
+
+              private var running = false
+              private var speed = Speed.NORMAL
+              private var useList = false
+              private var stage = Stage.LIST
+              private var stageStart = 0L
+              private var backTries = 0
+              private var nextDelay = POLL_MS
+              private var restUntil = 0L
+              private var sinceRest = 0
+              private var target: String? = null
+              private var blocked = 0
+              private var failedScrolls = 0
+              private var lastSig = ""
+              private val done = HashSet<String>()
+              private val pending = HashSet<String>()   // mod list: username yang belum di-block
+
+              // ---------- lifecycle ----------
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  val p = getSharedPreferences("cfg", MODE_PRIVATE)
+                  speed = Speed.values().getOrElse(p.getInt("speed", 1)) { Speed.NORMAL }
+                  useList = p.getBoolean("useList", false)
+                  buildPanel()
+              }
+
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+                  if (e == null || e.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+                  val pkg = e.packageName?.toString() ?: return
+                  when {
+                      pkg in TIKTOK -> { panel?.visibility = View.VISIBLE; if (!running) refreshMode() }
+                      pkg == packageName || pkg.contains("systemui") || pkg.contains("inputmethod") -> Unit
+                      else -> { stopRun("Berhenti (keluar TikTok)"); panel?.visibility = View.GONE }
+                  }
+              }
+
+              override fun onInterrupt() { stopRun("Interrupted") }
+
+              override fun onDestroy() {
+                  running = false
+                  handler.removeCallbacksAndMessages(null)
+                  panel?.let { runCatching { wm.removeView(it) } }
+                  super.onDestroy()
+              }
+
+              // ---------- overlay popup ----------
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun smallBtn(label: String, onClick: () -> Unit) = Button(this).apply {
+                  text = label; isAllCaps = false; textSize = 11f
+                  minHeight = 0; minimumHeight = 0; minWidth = 0; minimumWidth = 0
+                  setPadding(dp(10), dp(4), dp(10), dp(4))
+                  setOnClickListener { onClick() }
+                  layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34))
+                      .apply { setMargins(dp(2), dp(4), dp(2), 0) }
+              }
+
+              private fun buildPanel() {
+                  val prefs = getSharedPreferences("cfg", MODE_PRIVATE)
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(10), dp(8), dp(10), dp(8))
+                      background = GradientDrawable().apply {
+                          setColor(Color.argb(235, 28, 28, 28)); cornerRadius = dp(14).toFloat()
+                      }
+                  }
+                  statusView = TextView(this).apply {
+                      setTextColor(Color.WHITE); textSize = 12f; text = "Idle - pilih speed, tekan Start"
+                      maxWidth = dp(280)
+                  }
+                  val speedRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  Speed.values().forEach { s ->
+                      val b = smallBtn(s.label) {
+                          speed = s
+                          prefs.edit().putInt("speed", s.ordinal).apply()
+                          refreshSpeedBtns()
+                      }
+                      speedBtns[s] = b; speedRow.addView(b)
+                  }
+                  val ctrlRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  startBtn = smallBtn("Start") { if (running) stopRun("Stopped") else startRun() }
+                  modeBtn = smallBtn("") {
+                      if (!running) {
+                          useList = !useList
+                          prefs.edit().putBoolean("useList", useList).apply()
+                          refreshMode()
+                      }
+                  }
+                  ctrlRow.addView(startBtn); ctrlRow.addView(modeBtn)
+                  val ctrlRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  ctrlRow2.addView(smallBtn("Reset progress") {
+                      if (!running) { Targets.clearDone(this); setStatus("Progress list direset"); refreshMode() }
+                  })
+                  ctrlRow2.addView(smallBtn("Log") {
+                      dump(rootInActiveWindow, 0); setStatus("Tree dumped ke Logcat (tag TTBB)")
+                  })
+                  root.addView(statusView); root.addView(speedRow); root.addView(ctrlRow); root.addView(ctrlRow2)
+                  refreshSpeedBtns(); refreshMode()
+
+                  val lp = WindowManager.LayoutParams(
+                      ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.TOP or Gravity.START; x = dp(8); y = dp(120) }
+
+                  var sx = 0f; var sy = 0f; var ox = 0; var oy = 0
+                  root.setOnTouchListener { _, ev ->
+                      when (ev.action) {
+                          MotionEvent.ACTION_DOWN -> { sx = ev.rawX; sy = ev.rawY; ox = lp.x; oy = lp.y; true }
+                          MotionEvent.ACTION_MOVE -> {
+                              lp.x = ox + (ev.rawX - sx).toInt(); lp.y = oy + (ev.rawY - sy).toInt()
+                              wm.updateViewLayout(root, lp); true
+                          }
+                          else -> false
+                      }
+                  }
+                  root.visibility = View.GONE
+                  wm.addView(root, lp)
+                  panel = root; panelLp = lp
+              }
+
+              private fun refreshSpeedBtns() = speedBtns.forEach { (s, b) ->
+                  b.setBackgroundColor(if (s == speed) Color.rgb(254, 44, 85) else Color.rgb(90, 90, 90))
+                  b.setTextColor(Color.WHITE)
+              }
+
+              private fun refreshMode() {
+                  val n = Targets.load(this).size
+                  modeBtn?.text = if (useList) "Mod: List ($n)" else "Mod: Auto-detect"
+                  modeBtn?.setBackgroundColor(if (useList) Color.rgb(0, 140, 90) else Color.rgb(90, 90, 90))
+                  modeBtn?.setTextColor(Color.WHITE)
+              }
+
+              // skrin kekal hidup masa jalan supaya fon tak tidur tengah proses
+              private fun keepAwake(on: Boolean) {
+                  val lp = panelLp ?: return
+                  val p = panel ?: return
+                  lp.flags = if (on) WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                  else WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                  p.keepScreenOn = on
+                  runCatching { wm.updateViewLayout(p, lp) }
+              }
+
+              private fun setStatus(t: String) { statusView?.text = t }
+
+              // ---------- run loop ----------
+              private fun startRun() {
+                  done.clear(); pending.clear()
+                  blocked = 0; failedScrolls = 0; target = null; sinceRest = 0; restUntil = 0L; lastSig = ""
+                  if (useList) {
+                      val all = Targets.load(this)
+                      if (all.isEmpty()) { setStatus("List kosong. Upload .txt kat app dulu"); return }
+                      pending.addAll(all)
+                      pending.removeAll(Targets.loadDone(this))
+                      if (pending.isEmpty()) { setStatus("Semua dalam list dah siap. Tekan Reset progress kalau nak ulang"); return }
+                  }
+                  setStage(Stage.LIST_CHECK)
+                  running = true
+                  keepAwake(true)
+                  startBtn?.text = "Stop"
+                  setStatus(if (useList) "Running... baki ${pending.size}" else "Running...")
+                  handler.post(tick)
+              }
+
+              private fun stopRun(msg: String) {
+                  val was = running
+                  running = false
+                  handler.removeCallbacks(tick)
+                  keepAwake(false)
+                  startBtn?.text = "Start"
+                  if (was || msg.startsWith("Siap")) setStatus("$msg | blocked: $blocked" + if (useList) " | baki: ${pending.size}" else "")
+              }
+
+              private val tick = object : Runnable {
+                  override fun run() {
+                      if (!running) return
+                      nextDelay = POLL_MS
+                      try { step() } catch (e: Exception) { Log.e(TAG, "step", e); setStatus("Error: ${e.message}") }
+                      if (running) handler.postDelayed(this, nextDelay)
+                  }
+              }
+
+              private fun now() = SystemClock.uptimeMillis()
+              private fun elapsed() = now() - stageStart
+              private fun setStage(s: Stage) { stage = s; stageStart = now(); backTries = 0 }
+
+              /** Jeda gaya manusia lepas satu tindakan (dirandom ikut speed). Selain tu kita poll laju je. */
+              private fun pace() { nextDelay = Random.nextLong(speed.minMs, speed.maxMs + 1) }
+
+              private fun step() {
+                  val t = now()
+                  if (t < restUntil) {
+                      setStatus("Rehat ${(restUntil - t) / 1000 + 1}s | blocked: $blocked" + if (useList) " | baki: ${pending.size}" else "")
+                      nextDelay = 1000; return
+                  }
+                  val root = rootInActiveWindow ?: run { setStatus("Menunggu..."); return }
+                  if (root.packageName?.toString() !in TIKTOK) { setStatus("Buka TikTok > Followers"); return }
+
+                  if (stage != Stage.LIST && stage != Stage.LIST_CHECK && elapsed() > STUCK_MS) {
+                      setStatus("Skip @$target (tersangkut)")
+                      performGlobalAction(GLOBAL_ACTION_BACK)
+                      setStage(Stage.LIST_CHECK); pace(); return
+                  }
+                  when (stage) {
+                      Stage.LIST_CHECK -> listCheck(root)
+                      Stage.LIST -> scanList(root)
+                      Stage.PROFILE -> openMenu(root)
+                      Stage.MENU -> clickBlock(root, first = true)
+                      Stage.CONFIRM -> clickBlock(root, first = false)
+                      Stage.RETURN -> {
+                          performGlobalAction(GLOBAL_ACTION_BACK)
+                          setStage(Stage.LIST_CHECK); pace()
+                          if (useList && pending.isEmpty()) { stopRun("Siap semua dalam list"); return }
+                          if (sinceRest >= speed.restEvery) {
+                              sinceRest = 0
+                              restUntil = now() + speed.restSec * 1000L
+                          }
+                      }
+                  }
+              }
+
+              // pastikan kita memang kat senarai (banyak username kelihatan), kalau tak tekan back
+              private fun listCheck(root: AccessibilityNodeInfo) {
+                  val names = ArrayList<Pair<String, AccessibilityNodeInfo>>()
+                  collect(root, names)
+                  if (names.size >= 3) { setStage(Stage.LIST); return }
+                  if (elapsed() < 1200) return                       // tunggu transisi siap dulu
+                  if (++backTries > 3) { setStage(Stage.LIST); return }
+                  performGlobalAction(GLOBAL_ACTION_BACK)
+                  stageStart = now(); pace()
+              }
+
+              private fun norm(s: String) = s.removePrefix("@").lowercase()
+
+              private fun scanList(root: AccessibilityNodeInfo) {
+                  val names = ArrayList<Pair<String, AccessibilityNodeInfo>>()
+                  collect(root, names)
+                  val cand = names.firstOrNull { (t, _) ->
+                      val u = norm(t)
+                      u !in done && (if (useList) u in pending else BotDetector.isBot(t))
+                  }
+                  if (cand != null) {
+                      val u = norm(cand.first)
+                      done.add(u)
+                      if (clickNode(cand.second)) {
+                          target = u; failedScrolls = 0
+                          setStatus("Buka @$u | blocked: $blocked" + if (useList) " | baki: ${pending.size}" else "")
+                          setStage(Stage.PROFILE); pace()
+                      }
+                      return
+                  }
+                  // takde sasaran kat skrin: scroll macam orang, dan kesan hujung senarai
+                  val sig = names.joinToString(",") { it.first }
+                  if (sig == lastSig) failedScrolls++ else { failedScrolls = 0; lastSig = sig }
+                  if (failedScrolls >= END_SCROLLS) {
+                      stopRun(if (useList) "Siap (hujung senarai, ${pending.size} tak jumpa)" else "Siap (hujung senarai)")
+                      return
+                  }
+                  humanScroll(root)
+                  setStatus((if (failedScrolls > 0) "Tunggu load... " else "Cari... ") +
+                      "| blocked: $blocked" + if (useList) " | baki: ${pending.size}" else "")
+              }
+
+              // swipe sebenar dengan jarak/laju/kedudukan sikit-sikit rawak, bukan ACTION_SCROLL tepat
+              private fun humanScroll(root: AccessibilityNodeInfo) {
+                  val sc = ArrayList<AccessibilityNodeInfo>()
+                  scrollables(root, sc)
+                  val list = sc.maxByOrNull { val r = Rect(); it.getBoundsInScreen(r); r.width().toLong() * r.height() }
+                  val r = Rect()
+                  if (list != null) list.getBoundsInScreen(r)
+                  else r.set(0, 0, resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
+                  val h = r.height(); val w = r.width()
+                  var ok = false
+                  var dur = 0L
+                  if (h > 300 && w > 100) {
+                      val x = r.centerX() + Random.nextInt(-w / 8, w / 8 + 1)
+                      val startY = r.top + (h * Random.nextDouble(0.70, 0.82)).toInt()
+                      val endY = (startY - (h * Random.nextDouble(0.45, 0.68)).toInt()).coerceAtLeast(r.top + dp(24))
+                      dur = Random.nextLong(260, 520)
+                      val p = Path().apply {
+                          moveTo(x.toFloat(), startY.toFloat())
+                          lineTo((x + Random.nextInt(-dp(10), dp(10) + 1)).toFloat(), endY.toFloat())
+                      }
+                      val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, dur)).build()
+                      ok = dispatchGesture(g, null, null)
+                  }
+                  if (!ok) list?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                  nextDelay = dur + Random.nextLong(speed.minMs, speed.maxMs + 1)
+              }
+
+              private fun openMenu(root: AccessibilityNodeInfo) {
+                  val more = findNode(root) { label(it) in MORE_DESCS }
+                  if (more != null && clickNode(more)) { setStage(Stage.MENU); pace() }
+              }
+
+              private fun clickBlock(root: AccessibilityNodeInfo, first: Boolean) {
+                  if (!first && elapsed() < CONFIRM_WAIT_MS) return
+                  val all = ArrayList<AccessibilityNodeInfo>()
+                  collectBlock(root, all)
+                  // menu: ambil yang pertama. dialog confirm: ambil yang terakhir (paling atas)
+                  val node = if (first) all.firstOrNull() else all.lastOrNull()
+                  if (node != null && clickNode(node)) {
+                      pace()
+                      if (first) setStage(Stage.CONFIRM) else finishBlock()
+                  } else if (!first && elapsed() > 2500) {
+                      finishBlock()   // takde dialog confirm = dah siap
+                  }
+              }
+
+              private fun finishBlock() {
+                  blocked++; sinceRest++
+                  target?.let { u ->
+                      if (useList) { pending.remove(u); Targets.appendDone(this, u) }
+                  }
+                  setStatus("Blocked @$target | total: $blocked" + if (useList) " | baki: ${pending.size}" else "")
+                  setStage(Stage.RETURN)
+              }
+
+              // ---------- helpers ----------
+              private fun label(n: AccessibilityNodeInfo): String =
+                  (n.text ?: n.contentDescription)?.toString()?.trim()?.lowercase() ?: ""
+
+              private fun collect(n: AccessibilityNodeInfo?, out: MutableList<Pair<String, AccessibilityNodeInfo>>) {
+                  if (n == null) return
+                  val t = n.text?.toString()
+                  if (!t.isNullOrBlank() && n.isVisibleToUser && BotDetector.looksLikeUsername(t)) out.add(t to n)
+                  for (i in 0 until n.childCount) collect(n.getChild(i), out)
+              }
+
+              private fun collectBlock(n: AccessibilityNodeInfo?, out: MutableList<AccessibilityNodeInfo>) {
+                  if (n == null) return
+                  if (n.isVisibleToUser) {
+                      val l = label(n)
+                      if (l.isNotEmpty() && l.length <= 20 && BLOCK_WORDS.any { l.startsWith(it) }) out.add(n)
+                  }
+                  for (i in 0 until n.childCount) collectBlock(n.getChild(i), out)
+              }
+
+              private fun scrollables(n: AccessibilityNodeInfo?, out: MutableList<AccessibilityNodeInfo>) {
+                  if (n == null) return
+                  if (n.isVisibleToUser && n.isScrollable) out.add(n)
+                  for (i in 0 until n.childCount) scrollables(n.getChild(i), out)
+              }
+
+              private fun findNode(n: AccessibilityNodeInfo?, pred: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
+                  if (n == null) return null
+                  if (n.isVisibleToUser && pred(n)) return n
+                  for (i in 0 until n.childCount) findNode(n.getChild(i), pred)?.let { return it }
+                  return null
+              }
+
+              private fun clickNode(n: AccessibilityNodeInfo): Boolean {
+                  var cur: AccessibilityNodeInfo? = n
+                  var hops = 0
+                  while (cur != null && hops < 6) {
+                      if (cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+                      cur = cur.parent; hops++
+                  }
+                  val r = Rect(); n.getBoundsInScreen(r)
+                  if (r.isEmpty) return false
+                  val p = Path().apply { moveTo(r.exactCenterX(), r.exactCenterY()) }
+                  val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, 60)).build()
+                  return dispatchGesture(g, null, null)
+              }
+
+              private fun dump(n: AccessibilityNodeInfo?, d: Int) {
+                  if (n == null) return
+                  Log.d(TAG, " ".repeat(d) + "${n.className} id=${n.viewIdResourceName} t=${n.text} d=${n.contentDescription} click=${n.isClickable}")
+                  for (i in 0 until n.childCount) dump(n.getChild(i), d + 1)
+              }
+          }
+          TTBB_EOF
+          mkdir -p proj/app/src/main/java/com/ttbotblocker
+          cat > proj/app/src/main/java/com/ttbotblocker/MainActivity.kt <<'TTBB_EOF'
+          package com.ttbotblocker
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+              private lateinit var status: TextView
+              private lateinit var listInfo: TextView
+
+              companion object { private const val PICK = 101 }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val pad = (20 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad, pad, pad)
+                  }
+                  status = TextView(this).apply { textSize = 16f }
+                  listInfo = TextView(this).apply { textSize = 15f; setPadding(0, pad / 2, 0, pad / 2) }
+                  val help = TextView(this).apply {
+                      textSize = 14f
+                      text = "Cara guna:\n" +
+                          "1. Tekan 'Allow restricted settings' kalau Accessibility nampak kelabu (Android 13+ untuk app sideload).\n" +
+                          "2. Buka Accessibility, cari 'TT Bot Blocker', hidupkan.\n" +
+                          "3. (Pilihan) Upload list username .txt kat bawah. Satu @username satu baris, baris # diabaikan.\n" +
+                          "4. Buka TikTok, pergi senarai Followers kau.\n" +
+                          "5. Popup kecil keluar. Pilih speed, pilih mod List atau Auto-detect, tekan Start.\n" +
+                          "6. Tekan Stop bila-bila masa. Progress list disimpan, boleh sambung lepas ni."
+                  }
+                  val b1 = Button(this).apply {
+                      text = "Allow restricted settings (App info)"
+                      setOnClickListener {
+                          startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                      }
+                  }
+                  val b2 = Button(this).apply {
+                      text = "Buka Accessibility settings"
+                      setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  }
+                  val b3 = Button(this).apply {
+                      text = "Upload list username (.txt)"
+                      setOnClickListener {
+                          val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                              addCategory(Intent.CATEGORY_OPENABLE)
+                              type = "*/*"
+                              putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("text/plain", "text/*", "application/octet-stream"))
+                          }
+                          startActivityForResult(i, PICK)
+                      }
+                  }
+                  val b4 = Button(this).apply {
+                      text = "Kosongkan list"
+                      setOnClickListener { Targets.clearList(this@MainActivity); refreshInfo() }
+                  }
+                  root.addView(status); root.addView(listInfo); root.addView(b3); root.addView(b4)
+                  root.addView(help); root.addView(b1); root.addView(b2)
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode != PICK || resultCode != RESULT_OK) return
+                  val uri = data?.data ?: return
+                  try {
+                      val text = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: ""
+                      val list = Targets.parse(text)
+                      if (list.isEmpty()) {
+                          Toast.makeText(this, "Takde username sah dalam fail tu", Toast.LENGTH_LONG).show()
+                      } else {
+                          Targets.save(this, list)
+                          Toast.makeText(this, "${list.size} username dimuat", Toast.LENGTH_SHORT).show()
+                      }
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "Gagal baca fail: ${e.message}", Toast.LENGTH_LONG).show()
+                  }
+                  refreshInfo()
+              }
+
+              private fun refreshInfo() {
+                  val t = Targets.load(this)
+                  val d = Targets.loadDone(this).count { it in t }
+                  listInfo.text = if (t.isEmpty()) "List: kosong"
+                  else "List: ${t.size} username | dah block: $d | baki: ${t.size - d}"
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  val enabled = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+                      ?.contains(packageName) == true
+                  status.text = if (enabled) "Service: HIDUP" else "Service: belum hidup"
+                  refreshInfo()
+              }
+          }
+          TTBB_EOF
 
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.11.1
 
       - name: Build debug APK
+        working-directory: proj
         run: gradle assembleDebug --no-daemon --stacktrace
 
       - uses: actions/upload-artifact@v4
         with:
           name: TTBotBlocker-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: proj/app/build/outputs/apk/debug/*.apk
