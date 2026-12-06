@@ -62,8 +62,8 @@ jobs:
                   applicationId = "com.ttbotblocker"
                   minSdk = 26
                   targetSdk = 36
-                  versionCode = 3
-                  versionName = "0.3.0"
+                  versionCode = 4
+                  versionName = "0.4.0"
               }
               buildTypes { release { isMinifyEnabled = false } }
               compileOptions {
@@ -77,6 +77,11 @@ jobs:
           cat > proj/app/src/main/AndroidManifest.xml <<'TTBB_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <queries>
+                  <package android:name="com.zhiliaoapp.musically" />
+                  <package android:name="com.ss.android.ugc.trill" />
+              </queries>
 
               <application
                   android:allowBackup="false"
@@ -118,7 +123,7 @@ jobs:
           cat > proj/app/src/main/res/xml/accessibility_service_config.xml <<'TTBB_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeNotificationStateChanged"
               android:accessibilityFeedbackType="feedbackGeneric"
               android:accessibilityFlags="flagReportViewIds|flagIncludeNotImportantViews"
               android:canRetrieveWindowContent="true"
@@ -162,11 +167,16 @@ jobs:
               /** Baca teks .txt. Baris bermula '#' (header export) diabaikan. @ di depan dibuang, huruf kecil, buang duplicate. */
               fun parse(text: String): LinkedHashSet<String> {
                   val out = LinkedHashSet<String>()
-                  for (line in text.lineSequence()) {
-                      val s = line.trim()
+                  for (line in text.removePrefix("\uFEFF").lineSequence()) {
+                      var s = line.trim()
                       if (s.isEmpty() || s.startsWith("#")) continue
+                      val cut = s.indexOf(" #")
+                      if (cut >= 0) s = s.substring(0, cut)   // buang komen hujung baris
                       for (tok in s.split(splitRe)) {
-                          val u = tok.removePrefix("@").lowercase()
+                          var t = tok
+                          val at = t.indexOf("/@")             // link tiktok.com/@user pun boleh
+                          if (at >= 0) t = t.substring(at + 2).substringBefore('?').substringBefore('/')
+                          val u = t.removePrefix("@").lowercase()
                           if (validRe.matches(u)) out.add(u)
                       }
                   }
@@ -191,6 +201,12 @@ jobs:
               fun loadDone(c: Context): HashSet<String> {
                   val f = file(c, "done.txt")
                   return if (f.exists()) HashSet(f.readLines().map { it.trim() }.filter { it.isNotEmpty() }) else HashSet()
+              }
+
+              /** Username dalam list yang belum berjaya di-block (tak jumpa / tersangkut / belum sempat). */
+              fun notDone(c: Context): List<String> {
+                  val d = loadDone(c)
+                  return load(c).filter { it !in d }
               }
 
               fun appendDone(c: Context, u: String) { file(c, "done.txt").appendText(u + "\n") }
@@ -239,6 +255,7 @@ jobs:
           import android.accessibilityservice.GestureDescription
           import android.content.ClipData
           import android.content.ClipboardManager
+          import android.content.Intent
           import android.graphics.Color
           import android.graphics.Path
           import android.graphics.PixelFormat
@@ -303,6 +320,10 @@ jobs:
                   private const val RETRY_MS = 900L         // skrin tak berubah selepas tekan = tekan semula
                   private const val END_SCROLLS = 5         // scroll tak berubah N kali = hujung senarai
                   private const val MAX_STUCK_IN_ROW = 4
+                  private const val MAX_RECOVER = 4         // berapa kali boleh buka semula TikTok sebelum berhenti
+                  private const val MAX_BACKS = 6           // berapa kali Back bila tersesat sebelum berhenti
+                  private const val NOTI_PAUSE_MS = 3500L   // berhenti tap sekejap bila ada notifikasi masuk
+                  private val ROW_MORE = setOf("more", "more options", "more actions", "options", "menu", "lagi", "pilihan")
               }
 
               private val handler = Handler(Looper.getMainLooper())
@@ -337,6 +358,18 @@ jobs:
               private var targetRect: Rect? = null
               private var lastBlockRect: Rect? = null
 
+              // pemulihan gangguan + scan
+              private var interruptUntil = 0L
+              private var offAppSince = 0L
+              private var offSince = 0L
+              private var offBacks = 0
+              private var recoveries = 0
+              private var lastTikTok: String? = null
+              private var listRowId = ""                  // id view username dalam row senarai (dipelajari bila jumpa sasaran pertama)
+              private var scrollDir = 1                   // 1 = ke bawah, -1 = ke atas (pass patah balik)
+              private var wrapped = false
+              private val skipped = HashSet<String>()     // sempat tekan tapi tak siap (tersangkut / tak pasti)
+
               private var sinceRest = 0
               private var stuckRow = 0
               private var target: String? = null
@@ -359,6 +392,10 @@ jobs:
 
               override fun onAccessibilityEvent(e: AccessibilityEvent?) {
                   if (e == null) return
+                  if (e.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
+                      if (running) interruptUntil = now() + NOTI_PAUSE_MS   // ada notifikasi: jangan tap dulu
+                      return
+                  }
                   val pkg = e.packageName?.toString() ?: return
                   if (e.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
                       if (running && pkg in TIKTOK) kick()      // skrin berubah = terus semak (realtime)
@@ -371,7 +408,7 @@ jobs:
                           if (running) kick() else refreshMode()
                       }
                       pkg == packageName || pkg.contains("systemui") || pkg.contains("inputmethod") -> Unit
-                      else -> { stopRun("Berhenti (keluar TikTok)"); panel?.visibility = View.GONE }
+                      else -> { if (running) { kick() } else { panel?.visibility = View.GONE } }   // keluar TikTok masa jalan: step() cuba pulih
                   }
               }
 
@@ -436,7 +473,14 @@ jobs:
                       copyTree("MANUAL stage=$stage target=$target")
                       setStatus("Tree skrin disalin ke clipboard. Paste kat Claude.")
                   })
-                  root.addView(statusView); root.addView(speedRow); root.addView(ctrlRow); root.addView(ctrlRow2)
+                  val ctrlRow3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  ctrlRow3.addView(smallBtn("Ulang yang belum") {
+                      if (running) setStatus("Tunggu siap atau tekan Stop dulu")
+                      else if (!useList) setStatus("Tukar ke Mod List dulu")
+                      else startRun()
+                  })
+                  ctrlRow3.addView(smallBtn("Salin tak jumpa") { copyNotFound() })
+                  root.addView(statusView); root.addView(speedRow); root.addView(ctrlRow); root.addView(ctrlRow2); root.addView(ctrlRow3)
                   refreshSpeedBtns(); refreshMode()
 
                   val lp = WindowManager.LayoutParams(
@@ -492,6 +536,8 @@ jobs:
                   done.clear(); pending.clear(); listLabels.clear()
                   blocked = 0; failedScrolls = 0; target = null; sinceRest = 0; restUntil = 0L; lastSig = ""
                   stuckRow = 0; awaitingList = false; rowRetries = 0; gapUntil = 0L
+                  listRowId = ""; scrollDir = 1; wrapped = false; skipped.clear()
+                  offSince = 0L; offBacks = 0; recoveries = 0; offAppSince = 0L; interruptUntil = 0L
                   if (useList) {
                       val all = Targets.load(this)
                       if (all.isEmpty()) { setStatus("List kosong. Upload .txt kat app dulu"); return }
@@ -559,12 +605,20 @@ jobs:
                       setStatus("Rehat ${(restUntil - t) / 1000 + 1}s" + tail())
                       nextDelay = 500L; return
                   }
+                  if (t < interruptUntil) {
+                      setStatus("Ada notifikasi, tunggu..." + tail())
+                      stageStart += 260L                      // jangan kira masa tunggu notifikasi sebagai 'tersangkut'
+                      nextDelay = 250L; return
+                  }
                   if (t < gapUntil) { nextDelay = (gapUntil - t).coerceIn(10L, POLL_MS); return }
                   val root = rootInActiveWindow ?: return
-                  if (root.packageName?.toString() !in TIKTOK) { setStatus("Buka TikTok > Followers"); nextDelay = 300L; return }
+                  val curPkg = root.packageName?.toString() ?: ""
+                  if (curPkg !in TIKTOK) { offApp(curPkg, t); return }
+                  offAppSince = 0L; lastTikTok = curPkg
 
                   val snap = snapshot(root)
                   if (stage != Stage.LIST && elapsed() > STUCK_MS) { stuck(); return }
+                  if (stage == Stage.LIST && !awaitingList && !onTrack(snap)) return
                   when (stage) {
                       Stage.LIST -> scanList(snap)
                       Stage.OPEN -> openStage(snap)
@@ -577,6 +631,7 @@ jobs:
 
               private fun stuck() {
                   stuckRow++
+                  target?.let { skipped.add(it) }
                   if (stuckRow == 1 || stuckRow >= MAX_STUCK_IN_ROW) copyTree("STUCK stage=$stage target=$target")
                   setStatus("Skip @$target (tersangkut: $stage)" + tail())
                   performGlobalAction(GLOBAL_ACTION_BACK)
@@ -612,11 +667,14 @@ jobs:
                   if (cand != null) {
                       val u = norm(cand.text)
                       done.add(u)
+                      if (listRowId.isEmpty() && cand.id.isNotEmpty()) listRowId = cand.id
                       if (clickNode(cand.node)) {
                           target = u; targetRect = Rect(cand.r); failedScrolls = 0
                           rowTapAt = now(); rowRetries = 0
                           setStatus("Buka @$u" + tail())
                           setStage(Stage.OPEN); gap()
+                      } else {
+                          skipped.add(u)
                       }
                       return
                   }
@@ -624,11 +682,23 @@ jobs:
                   // takde sasaran kat skrin: scroll macam orang, dan kesan hujung senarai
                   val sig = rows.joinToString(",") { it.label }
                   if (sig == lastSig) failedScrolls++ else { failedScrolls = 0; lastSig = sig }
+                  if (wrapped && skipped.isEmpty()) {
+                      stopRun("Siap (${pending.size} tak jumpa)")   // pass patah balik: semua yang tersangkut dah selesai
+                      return
+                  }
                   if (failedScrolls >= END_SCROLLS) {
+                      if (useList && !wrapped && skipped.isNotEmpty()) {
+                          // hujung senarai, tapi ada yang tersangkut tadi: patah balik ke atas sekali je
+                          wrapped = true; scrollDir = -1
+                          done.removeAll(skipped)
+                          failedScrolls = 0; lastSig = ""
+                          setStatus("Hujung senarai, patah balik ke atas cari yang terlepas" + tail())
+                          return
+                      }
                       stopRun(if (useList) "Siap (hujung senarai, ${pending.size} tak jumpa)" else "Siap (hujung senarai)")
                       return
                   }
-                  humanScroll(snap)
+                  humanScroll(snap, scrollDir)
                   setStatus((if (failedScrolls > 0) "Tunggu load... " else "Cari... ") + tail().removePrefix(" | "))
               }
 
@@ -645,7 +715,7 @@ jobs:
               }
 
               // swipe sebenar dengan jarak/laju/kedudukan sikit-sikit rawak
-              private fun humanScroll(snap: List<Nd>) {
+              private fun humanScroll(snap: List<Nd>, dir: Int = 1) {
                   val list = snap.filter { it.node.isScrollable }.maxByOrNull { it.r.width().toLong() * it.r.height() }
                   val r = Rect()
                   if (list != null) r.set(list.r)
@@ -655,8 +725,8 @@ jobs:
                   var dur = 0L
                   if (h > 300 && w > 100) {
                       val x = r.centerX() + Random.nextInt(-w / 8, w / 8 + 1)
-                      val startY = r.top + (h * Random.nextDouble(0.70, 0.82)).toInt()
-                      val endY = (startY - (h * Random.nextDouble(0.45, 0.68)).toInt()).coerceAtLeast(r.top + dp(24))
+                      val startY = if (dir >= 0) r.top + (h * Random.nextDouble(0.70, 0.82)).toInt() else r.top + (h * Random.nextDouble(0.18, 0.30)).toInt()
+                      val endY = if (dir >= 0) (startY - (h * Random.nextDouble(0.45, 0.68)).toInt()).coerceAtLeast(r.top + dp(24)) else (startY + (h * Random.nextDouble(0.45, 0.68)).toInt()).coerceAtMost(r.bottom - dp(24))
                       dur = Random.nextLong(speed.swipeMin, speed.swipeMax + 1)
                       val p = Path().apply {
                           moveTo(x.toFloat(), startY.toFloat())
@@ -665,7 +735,7 @@ jobs:
                       val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, dur)).build()
                       ok = dispatchGesture(g, null, null)
                   }
-                  if (!ok) list?.node?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                  if (!ok) list?.node?.performAction(if (dir >= 0) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
                   // tunggu swipe habis + senarai sempat render, lepas tu scan semula
                   nextDelay = dur + Random.nextLong(speed.gapMin, speed.gapMax + 1) + 120L
               }
@@ -674,6 +744,30 @@ jobs:
               private fun openStage(snap: List<Nd>) {
                   if (hasMenu(snap)) { setStage(Stage.MENU); return }
 
+                  // Masih kat senarai Followers (baris tak buka profil)? Guna butang More dalam BARIS SASARAN je.
+                  // Jangan pernah guna butang More baris lain (nanti tersalah block orang lain).
+                  if (isListScreen(snap)) {
+                      val tn = targetNode(snap) ?: return
+                      if (now() - rowTapAt < 1200L) return        // bagi masa profil keluar dulu
+                      val mb = rowMore(snap, tn)
+                      if (mb != null) {
+                          if (lastActionAt == 0L || canRetry(snap, 1100L)) {
+                              press(mb.node)
+                              markAction(snap)
+                              setStatus("Tekan More dalam baris @$target")
+                              gap()
+                          }
+                          return
+                      }
+                      val tr = targetRect
+                      if (tr != null && rowRetries < 2 && now() - rowTapAt > 1800L) {
+                          tapAt(tr.exactCenterX(), tr.exactCenterY())
+                          rowRetries++; rowTapAt = now(); gap()
+                      }
+                      return
+                  }
+
+                  // Dah kat profil: cari butang menu/share kat atas
                   val op = findOpener(snap, elapsed() > 900)
                   if (op != null) {
                       if (lastActionAt == 0L || canRetry(snap, 1100L)) {
@@ -682,13 +776,6 @@ jobs:
                           setStatus("Tekan menu/share @$target")
                           gap()
                       }
-                      return
-                  }
-                  // profil tak keluar-keluar & skrin masih senarai: baris tadi tak kena tekan, cuba tap betul-betul
-                  val tr = targetRect
-                  if (tr != null && rowRetries < 2 && now() - rowTapAt > 1800L && looksLikeList(snap)) {
-                      tapAt(tr.exactCenterX(), tr.exactCenterY())
-                      rowRetries++; rowTapAt = now(); gap()
                   }
               }
 
@@ -741,7 +828,13 @@ jobs:
                       return
                   }
                   // takde Block langsung: dialog belum keluar, atau TikTok terus block tanpa confirm
-                  if (blockedEvidence(snap) || elapsed() > 1600L) finishBlock()
+                  if (blockedEvidence(snap)) { finishBlock(); return }
+                  if (elapsed() > 1600L) {
+                      // tiada bukti block dan tiada dialog (mungkin terganggu): JANGAN tanda siap, kekal 'belum'
+                      target?.let { skipped.add(it) }
+                      setStatus("Tak pasti @$target dah block, kekal belum" + tail())
+                      setStage(Stage.BACK)
+                  }
               }
 
               // ---------- VERIFY ----------
@@ -757,8 +850,9 @@ jobs:
               }
 
               private fun finishBlock() {
-                  blocked++; sinceRest++; stuckRow = 0
+                  blocked++; sinceRest++; stuckRow = 0; recoveries = 0
                   target?.let { u ->
+                      skipped.remove(u)
                       if (useList) { pending.remove(u); Targets.appendDone(this, u) }
                   }
                   setStatus("Blocked @$target" + tail())
@@ -809,6 +903,103 @@ jobs:
                   if (!allowFallback) return null
                   val bar = snap.filter { it.clickable && it.r.centerY() < h * 0.2 && it.r.width() < w * 0.3 }
                   return bar.maxByOrNull { it.r.centerX() }
+              }
+
+              // ---------- pemulihan gangguan ----------
+              /** Skrin ni senarai Followers? Guna id view username yang dipelajari; kalau belum, banding label. */
+              private fun isListScreen(snap: List<Nd>): Boolean {
+                  if (listRowId.isNotEmpty()) {
+                      val n = snap.count { it.id == listRowId && it.text.isNotBlank() }
+                      return n >= 2 || (n >= 1 && looksLikeList(snap))
+                  }
+                  return listLabels.isNotEmpty() && looksLikeList(snap)
+              }
+
+              private fun targetNode(snap: List<Nd>): Nd? {
+                  val t = target ?: return null
+                  return snap.firstOrNull { it.text.isNotBlank() && norm(it.text) == t }
+              }
+
+              /** Butang More (tiga titik) dalam baris yang sama dengan username sasaran, sebelah kanan. */
+              private fun rowMore(snap: List<Nd>, tn: Nd): Nd? {
+                  val w = resources.displayMetrics.widthPixels
+                  var top = tn.r.top - dp(24)
+                  var bottom = tn.r.bottom + dp(24)
+                  var cur: AccessibilityNodeInfo? = tn.node.parent
+                  var hops = 0
+                  while (cur != null && hops < 6) {
+                      val b = Rect()
+                      cur.getBoundsInScreen(b)
+                      if (b.width() >= w * 0.9f && b.height() < dp(260)) { top = b.top; bottom = b.bottom; break }
+                      cur = cur.parent
+                      hops++
+                  }
+                  val mid = tn.r.centerY()
+                  return snap.filter {
+                      (it.label in ROW_MORE || it.label.contains("more")) &&
+                          it.r.centerX() > w * 0.55f && it.r.centerY() in top..bottom
+                  }.minByOrNull { Math.abs(it.r.centerY() - mid) }
+              }
+
+              /** Dalam LIST tapi skrin bukan senarai Followers (contoh: tersentuh notifikasi follow): Back sampai balik. */
+              private fun onTrack(snap: List<Nd>): Boolean {
+                  if (listRowId.isEmpty()) return true
+                  if (isListScreen(snap)) { offSince = 0L; offBacks = 0; return true }
+                  val t = now()
+                  if (offSince == 0L) { offSince = t; return false }
+                  if (t - offSince < 2500L) return false     // tunggu 2.5s dulu (skrin mungkin lambat load)
+                  offBacks++
+                  if (offBacks > MAX_BACKS) {
+                      stopRun("Berhenti: tak jumpa balik senarai Followers. Progress disimpan, buka senarai dan tekan Start")
+                      return false
+                  }
+                  performGlobalAction(GLOBAL_ACTION_BACK)
+                  setStatus("Bukan senarai Followers, Back ($offBacks)" + tail())
+                  offSince = t
+                  gap()
+                  return false
+              }
+
+              /** TikTok tak ada kat depan (keluar app / notifikasi / panggilan): tunggu, lepas tu buka semula. */
+              private fun offApp(pkg: String, t: Long) {
+                  if (offAppSince == 0L) offAppSince = t
+                  val waitMs = if (pkg.contains("systemui") || pkg.contains("inputmethod")) 6000L else 1500L
+                  nextDelay = 300L
+                  if (t - offAppSince <= waitMs) { setStatus("Tunggu TikTok balik..." + tail()); return }
+                  recoveries++
+                  if (recoveries > MAX_RECOVER) {
+                      stopRun("Berhenti: TikTok tak balik. Progress disimpan, buka senarai Followers dan tekan Start")
+                      return
+                  }
+                  setStatus("Buka semula TikTok..." + tail())
+                  if (!relaunchTikTok()) {
+                      stopRun("Berhenti: tak boleh buka TikTok sendiri. Buka manual ke senarai Followers dan tekan Start")
+                      return
+                  }
+                  offAppSince = t + 3000L
+              }
+
+              private fun relaunchTikTok(): Boolean {
+                  val order = listOfNotNull(lastTikTok) + TIKTOK
+                  for (p in order) {
+                      val i = packageManager.getLaunchIntentForPackage(p) ?: continue
+                      i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      return try { startActivity(i); true } catch (e: Exception) { false }
+                  }
+                  return false
+              }
+
+              /** Salin semua username dalam list yang belum berjaya di-block (satu @username setiap baris). */
+              private fun copyNotFound() {
+                  if (running) { setStatus("Stop dulu atau tunggu siap, baru salin"); return }
+                  val left = Targets.notDone(this)
+                  if (left.isEmpty()) { setStatus("Takde yang belum. Semua dalam list dah block"); return }
+                  val text = left.joinToString("\n") { "@$it" }
+                  val ok = runCatching {
+                      val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                      cm.setPrimaryClip(ClipData.newPlainText("ttbb-notfound", text))
+                  }.isSuccess
+                  setStatus(if (ok) "${left.size} username belum block disalin. Paste kat nota" else "Gagal salin ke clipboard")
               }
 
               // ---------- helpers ----------
@@ -902,6 +1093,8 @@ jobs:
           package com.ttbotblocker
 
           import android.app.Activity
+          import android.content.ClipData
+          import android.content.ClipboardManager
           import android.content.Intent
           import android.net.Uri
           import android.os.Bundle
@@ -962,7 +1155,20 @@ jobs:
                       text = "Kosongkan list"
                       setOnClickListener { Targets.clearList(this@MainActivity); refreshInfo() }
                   }
-                  root.addView(status); root.addView(listInfo); root.addView(b3); root.addView(b4)
+                  val b5 = Button(this).apply {
+                      text = "Salin tak jumpa (belum block)"
+                      setOnClickListener {
+                          val left = Targets.notDone(this@MainActivity)
+                          if (left.isEmpty()) {
+                              Toast.makeText(this@MainActivity, "Takde yang belum", Toast.LENGTH_SHORT).show()
+                          } else {
+                              val cm = this@MainActivity.getSystemService("clipboard") as ClipboardManager
+                              cm.setPrimaryClip(ClipData.newPlainText("ttbb-notfound", left.joinToString("\n") { "@$it" }))
+                              Toast.makeText(this@MainActivity, "${left.size} username disalin", Toast.LENGTH_SHORT).show()
+                          }
+                      }
+                  }
+                  root.addView(status); root.addView(listInfo); root.addView(b3); root.addView(b4); root.addView(b5)
                   root.addView(help); root.addView(b1); root.addView(b2)
                   setContentView(ScrollView(this).apply { addView(root) })
               }
