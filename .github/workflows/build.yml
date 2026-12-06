@@ -62,8 +62,8 @@ jobs:
                   applicationId = "com.ttbotblocker"
                   minSdk = 26
                   targetSdk = 36
-                  versionCode = 2
-                  versionName = "0.2.0"
+                  versionCode = 3
+                  versionName = "0.3.0"
               }
               buildTypes { release { isMinifyEnabled = false } }
               compileOptions {
@@ -118,12 +118,12 @@ jobs:
           cat > proj/app/src/main/res/xml/accessibility_service_config.xml <<'TTBB_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
               android:accessibilityFeedbackType="feedbackGeneric"
               android:accessibilityFlags="flagReportViewIds|flagIncludeNotImportantViews"
               android:canRetrieveWindowContent="true"
               android:canPerformGestures="true"
-              android:notificationTimeout="100"
+              android:notificationTimeout="30"
               android:description="@string/service_desc" />
           TTBB_EOF
           mkdir -p proj/app/src/main/java/com/ttbotblocker
@@ -131,14 +131,18 @@ jobs:
           package com.ttbotblocker
 
           /**
-           * Empat mod speed. Delay antara langkah dirandom antara min-max supaya tak nampak robotik.
-           * restEvery/restSec = rehat automatik tiap N akaun supaya TikTok tak limit akaun kau.
+           * Dua mod je, dua-dua laju. Takde jeda buta: app terus bertindak bila skrin dah sedia (realtime),
+           * gap = jeda kecil rawak lepas setiap tekan supaya tak nampak robotik.
+           * swipe = tempoh swipe scroll. restEvery/restSec = rehat pendek tiap N akaun.
            */
-          enum class Speed(val label: String, val minMs: Long, val maxMs: Long, val restEvery: Int, val restSec: Int) {
-              SLOW("Slow", 3500, 6000, 30, 60),     // paling selamat
-              NORMAL("Normal", 1800, 3200, 60, 30),
-              FAST("Fast", 900, 1600, 100, 20),     // risiko TikTok limit lebih tinggi
-              TURBO("Turbo", 300, 550, 120, 20)     // paling laju, risiko limit paling tinggi
+          enum class Speed(
+              val label: String,
+              val gapMin: Long, val gapMax: Long,
+              val swipeMin: Long, val swipeMax: Long,
+              val restEvery: Int, val restSec: Int
+          ) {
+              LAJU("Laju", 150, 320, 240, 420, 100, 15),
+              TURBO("Turbo", 40, 120, 170, 300, 150, 10)
           }
           TTBB_EOF
           mkdir -p proj/app/src/main/java/com/ttbotblocker
@@ -233,6 +237,8 @@ jobs:
 
           import android.accessibilityservice.AccessibilityService
           import android.accessibilityservice.GestureDescription
+          import android.content.ClipData
+          import android.content.ClipboardManager
           import android.graphics.Color
           import android.graphics.Path
           import android.graphics.PixelFormat
@@ -254,20 +260,49 @@ jobs:
           import android.widget.TextView
           import kotlin.random.Random
 
+          /**
+           * Aliran (semua berdasarkan APA YANG NAMPAK kat skrin, bukan agak-agak masa):
+           *  LIST    : scroll senarai Followers, cari username sasaran, tekan
+           *  OPEN    : tunggu profil keluar, cari butang menu/share (kanan atas), tekan
+           *  MENU    : cari "Block" dalam sheet menu (swipe mendatar kalau tersorok), tekan
+           *  CONFIRM : tunggu dialog confirm, tekan Block kat dialog
+           *  VERIFY  : pastikan dialog hilang / ada tanda "Blocked", kira 1 akaun
+           *  BACK    : tekan back, pastikan balik kat senarai, cari sasaran seterusnya
+           */
           class BotBlockerService : AccessibilityService() {
 
-              private enum class Stage { LIST, PROFILE, MENU, CONFIRM, RETURN, LIST_CHECK }
+              private enum class Stage { LIST, OPEN, MENU, CONFIRM, VERIFY, BACK }
+
+              private class Nd(
+                  val label: String, val text: String, val id: String,
+                  val clickable: Boolean, val r: Rect, val node: AccessibilityNodeInfo
+              )
 
               companion object {
                   private const val TAG = "TTBB"
                   // TikTok global + versi Asia (Malaysia guna trill)
                   private val TIKTOK = setOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill")
-                  private val MORE_DESCS = setOf("more", "more options", "lagi", "pilihan", "options", "menu")
-                  private val BLOCK_WORDS = listOf("block", "sekat")
-                  private const val POLL_MS = 200L          // semak skrin tiap 200ms bila tengah tunggu butang keluar
-                  private const val STUCK_MS = 7000L        // skip akaun kalau satu langkah tersangkut lebih lama
-                  private const val CONFIRM_WAIT_MS = 500L  // bagi dialog confirm sempat keluar
-                  private const val END_SCROLLS = 5         // berapa kali scroll tak berubah = hujung senarai
+                  private val OPENER = setOf(
+                      "share", "share profile", "more", "more options", "more actions", "options", "menu",
+                      "profile options", "profile menu", "kongsi", "kongsi profil", "lagi", "pilihan",
+                      "bagikan", "bagikan profil"
+                  )
+                  private val ID_HINTS = listOf("share", "more", "menu", "option")
+                  private val BLOCK_SET = setOf(
+                      "block", "sekat", "blokir", "block user", "sekat pengguna", "blokir pengguna",
+                      "block account", "sekat akaun"
+                  )
+                  private val REPORT_SET = setOf("report", "laporkan", "lapor", "report user", "laporkan pengguna")
+                  private val STOP = setOf(
+                      "follow", "following", "followers", "friends", "message", "likes", "videos", "remove",
+                      "block", "share", "more", "report", "ikuti", "mengikuti", "pengikut", "mesej", "suka",
+                      "video", "buang"
+                  )
+                  private const val POLL_MS = 100L          // semak skrin tiap 100ms (selain event realtime)
+                  private const val STUCK_MS = 7000L        // satu langkah tersangkut lebih lama = skip akaun
+                  private const val RETRY_MS = 900L         // skrin tak berubah selepas tekan = tekan semula
+                  private const val END_SCROLLS = 5         // scroll tak berubah N kali = hujung senarai
+                  private const val MAX_STUCK_IN_ROW = 4
               }
 
               private val handler = Handler(Looper.getMainLooper())
@@ -280,18 +315,35 @@ jobs:
               private val speedBtns = mutableMapOf<Speed, Button>()
 
               private var running = false
-              private var speed = Speed.NORMAL
-              private var useList = false
+              private var speed = Speed.TURBO
+              private var useList = true
               private var stage = Stage.LIST
               private var stageStart = 0L
-              private var backTries = 0
-              private var nextDelay = POLL_MS
+              private var gapUntil = 0L
               private var restUntil = 0L
+              private var lastStepAt = 0L
+              private var nextDelay = POLL_MS
+
+              private var lastActionAt = 0L
+              private var lastActionSig = 0
+              private var actionTries = 0
+              private var verifyTries = 0
+              private var swipes = 0
+              private var lastSwipeAt = 0L
+              private var backTries = 0
+              private var awaitingList = false
+              private var rowTapAt = 0L
+              private var rowRetries = 0
+              private var targetRect: Rect? = null
+              private var lastBlockRect: Rect? = null
+
               private var sinceRest = 0
+              private var stuckRow = 0
               private var target: String? = null
               private var blocked = 0
               private var failedScrolls = 0
               private var lastSig = ""
+              private val listLabels = HashSet<String>()
               private val done = HashSet<String>()
               private val pending = HashSet<String>()   // mod list: username yang belum di-block
 
@@ -300,16 +352,24 @@ jobs:
                   super.onServiceConnected()
                   wm = getSystemService(WINDOW_SERVICE) as WindowManager
                   val p = getSharedPreferences("cfg", MODE_PRIVATE)
-                  speed = Speed.values().getOrElse(p.getInt("speed", 1)) { Speed.NORMAL }
-                  useList = p.getBoolean("useList", false)
+                  speed = Speed.values().getOrElse(p.getInt("speed2", 1)) { Speed.TURBO }
+                  useList = p.getBoolean("useList", true)
                   buildPanel()
               }
 
               override fun onAccessibilityEvent(e: AccessibilityEvent?) {
-                  if (e == null || e.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+                  if (e == null) return
                   val pkg = e.packageName?.toString() ?: return
+                  if (e.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+                      if (running && pkg in TIKTOK) kick()      // skrin berubah = terus semak (realtime)
+                      return
+                  }
+                  if (e.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
                   when {
-                      pkg in TIKTOK -> { panel?.visibility = View.VISIBLE; if (!running) refreshMode() }
+                      pkg in TIKTOK -> {
+                          panel?.visibility = View.VISIBLE
+                          if (running) kick() else refreshMode()
+                      }
                       pkg == packageName || pkg.contains("systemui") || pkg.contains("inputmethod") -> Unit
                       else -> { stopRun("Berhenti (keluar TikTok)"); panel?.visibility = View.GONE }
                   }
@@ -346,14 +406,14 @@ jobs:
                       }
                   }
                   statusView = TextView(this).apply {
-                      setTextColor(Color.WHITE); textSize = 12f; text = "Idle - pilih speed, tekan Start"
+                      setTextColor(Color.WHITE); textSize = 12f; text = "Idle - tekan Start kat senarai Followers"
                       maxWidth = dp(280)
                   }
                   val speedRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
                   Speed.values().forEach { s ->
                       val b = smallBtn(s.label) {
                           speed = s
-                          prefs.edit().putInt("speed", s.ordinal).apply()
+                          prefs.edit().putInt("speed2", s.ordinal).apply()
                           refreshSpeedBtns()
                       }
                       speedBtns[s] = b; speedRow.addView(b)
@@ -372,8 +432,9 @@ jobs:
                   ctrlRow2.addView(smallBtn("Reset progress") {
                       if (!running) { Targets.clearDone(this); setStatus("Progress list direset"); refreshMode() }
                   })
-                  ctrlRow2.addView(smallBtn("Log") {
-                      dump(rootInActiveWindow, 0); setStatus("Tree dumped ke Logcat (tag TTBB)")
+                  ctrlRow2.addView(smallBtn("Salin tree") {
+                      copyTree("MANUAL stage=$stage target=$target")
+                      setStatus("Tree skrin disalin ke clipboard. Paste kat Claude.")
                   })
                   root.addView(statusView); root.addView(speedRow); root.addView(ctrlRow); root.addView(ctrlRow2)
                   refreshSpeedBtns(); refreshMode()
@@ -424,10 +485,13 @@ jobs:
 
               private fun setStatus(t: String) { statusView?.text = t }
 
+              private fun tail() = " | blocked: $blocked" + if (useList) " | baki: ${pending.size}" else ""
+
               // ---------- run loop ----------
               private fun startRun() {
-                  done.clear(); pending.clear()
+                  done.clear(); pending.clear(); listLabels.clear()
                   blocked = 0; failedScrolls = 0; target = null; sinceRest = 0; restUntil = 0L; lastSig = ""
+                  stuckRow = 0; awaitingList = false; rowRetries = 0; gapUntil = 0L
                   if (useList) {
                       val all = Targets.load(this)
                       if (all.isEmpty()) { setStatus("List kosong. Upload .txt kat app dulu"); return }
@@ -435,11 +499,11 @@ jobs:
                       pending.removeAll(Targets.loadDone(this))
                       if (pending.isEmpty()) { setStatus("Semua dalam list dah siap. Tekan Reset progress kalau nak ulang"); return }
                   }
-                  setStage(Stage.LIST_CHECK)
+                  setStage(Stage.LIST)
                   running = true
                   keepAwake(true)
                   startBtn?.text = "Stop"
-                  setStatus(if (useList) "Running... baki ${pending.size}" else "Running...")
+                  setStatus("Running..." + tail())
                   handler.post(tick)
               }
 
@@ -449,106 +513,142 @@ jobs:
                   handler.removeCallbacks(tick)
                   keepAwake(false)
                   startBtn?.text = "Start"
-                  if (was || msg.startsWith("Siap")) setStatus("$msg | blocked: $blocked" + if (useList) " | baki: ${pending.size}" else "")
+                  if (was || msg.startsWith("Siap")) setStatus(msg + tail())
               }
 
               private val tick = object : Runnable {
                   override fun run() {
                       if (!running) return
                       nextDelay = POLL_MS
+                      lastStepAt = SystemClock.uptimeMillis()
                       try { step() } catch (e: Exception) { Log.e(TAG, "step", e); setStatus("Error: ${e.message}") }
-                      if (running) handler.postDelayed(this, nextDelay)
+                      if (running) { handler.removeCallbacks(this); handler.postDelayed(this, nextDelay) }
                   }
+              }
+
+              // dipanggil bila skrin TikTok berubah: semak terus (had ~25 kali/saat)
+              private fun kick() {
+                  val wait = (lastStepAt + 40 - SystemClock.uptimeMillis()).coerceAtLeast(0L)
+                  handler.removeCallbacks(tick)
+                  handler.postDelayed(tick, wait)
               }
 
               private fun now() = SystemClock.uptimeMillis()
               private fun elapsed() = now() - stageStart
-              private fun setStage(s: Stage) { stage = s; stageStart = now(); backTries = 0 }
 
-              /** Jeda gaya manusia lepas satu tindakan (dirandom ikut speed). Selain tu kita poll laju je. */
-              private fun pace() { nextDelay = Random.nextLong(speed.minMs, speed.maxMs + 1) }
+              private fun setStage(s: Stage) {
+                  stage = s; stageStart = now()
+                  lastActionAt = 0L; lastActionSig = 0; actionTries = 0
+                  verifyTries = 0; swipes = 0; lastSwipeAt = 0L; backTries = 0
+              }
+
+              /** Jeda kecil rawak lepas tekan (gaya manusia). Bukan jeda buta: step() terus jalan bila gap habis. */
+              private fun gap() { gapUntil = now() + Random.nextLong(speed.gapMin, speed.gapMax + 1) }
+
+              private fun markAction(snap: List<Nd>) { lastActionAt = now(); lastActionSig = sigOf(snap) }
+
+              /** Boleh tekan semula: dah lama lepas tekan tadi DAN skrin langsung tak berubah. */
+              private fun canRetry(snap: List<Nd>, ms: Long) =
+                  lastActionAt != 0L && now() - lastActionAt > ms && sigOf(snap) == lastActionSig
+
+              private fun sigOf(snap: List<Nd>) = snap.joinToString("|") { it.label }.hashCode()
 
               private fun step() {
                   val t = now()
                   if (t < restUntil) {
-                      setStatus("Rehat ${(restUntil - t) / 1000 + 1}s | blocked: $blocked" + if (useList) " | baki: ${pending.size}" else "")
-                      nextDelay = 1000; return
+                      setStatus("Rehat ${(restUntil - t) / 1000 + 1}s" + tail())
+                      nextDelay = 500L; return
                   }
-                  val root = rootInActiveWindow ?: run { setStatus("Menunggu..."); return }
-                  if (root.packageName?.toString() !in TIKTOK) { setStatus("Buka TikTok > Followers"); return }
+                  if (t < gapUntil) { nextDelay = (gapUntil - t).coerceIn(10L, POLL_MS); return }
+                  val root = rootInActiveWindow ?: return
+                  if (root.packageName?.toString() !in TIKTOK) { setStatus("Buka TikTok > Followers"); nextDelay = 300L; return }
 
-                  if (stage != Stage.LIST && stage != Stage.LIST_CHECK && elapsed() > STUCK_MS) {
-                      setStatus("Skip @$target (tersangkut)")
-                      performGlobalAction(GLOBAL_ACTION_BACK)
-                      setStage(Stage.LIST_CHECK); pace(); return
-                  }
+                  val snap = snapshot(root)
+                  if (stage != Stage.LIST && elapsed() > STUCK_MS) { stuck(); return }
                   when (stage) {
-                      Stage.LIST_CHECK -> listCheck(root)
-                      Stage.LIST -> scanList(root)
-                      Stage.PROFILE -> openMenu(root)
-                      Stage.MENU -> clickBlock(root, first = true)
-                      Stage.CONFIRM -> clickBlock(root, first = false)
-                      Stage.RETURN -> {
-                          performGlobalAction(GLOBAL_ACTION_BACK)
-                          setStage(Stage.LIST_CHECK); pace()
-                          if (useList && pending.isEmpty()) { stopRun("Siap semua dalam list"); return }
-                          if (sinceRest >= speed.restEvery) {
-                              sinceRest = 0
-                              restUntil = now() + speed.restSec * 1000L
+                      Stage.LIST -> scanList(snap)
+                      Stage.OPEN -> openStage(snap)
+                      Stage.MENU -> menuStage(snap)
+                      Stage.CONFIRM -> confirmStage(snap)
+                      Stage.VERIFY -> verifyStage(snap)
+                      Stage.BACK -> backStage()
+                  }
+              }
+
+              private fun stuck() {
+                  stuckRow++
+                  if (stuckRow == 1 || stuckRow >= MAX_STUCK_IN_ROW) copyTree("STUCK stage=$stage target=$target")
+                  setStatus("Skip @$target (tersangkut: $stage)" + tail())
+                  performGlobalAction(GLOBAL_ACTION_BACK)
+                  setStage(Stage.LIST); awaitingList = true; gap()
+                  if (stuckRow >= MAX_STUCK_IN_ROW) stopRun("Berhenti: tersangkut $MAX_STUCK_IN_ROW kali. Tree disalin ke clipboard, paste kat Claude")
+              }
+
+              // ---------- LIST ----------
+              private fun scanList(snap: List<Nd>) {
+                  val rows = snap.filter { it.text.isNotBlank() && BotDetector.looksLikeUsername(it.text) }
+
+                  if (awaitingList) {
+                      if (looksLikeList(snap)) {
+                          awaitingList = false
+                      } else {
+                          // masih kat profil (nampak butang menu)? tekan back lagi. Kalau tak, anggap dah kat senarai
+                          val onProfile = findOpener(snap, false) != null
+                          if (onProfile && elapsed() > 800 && backTries < 3) {
+                              performGlobalAction(GLOBAL_ACTION_BACK)
+                              backTries++; stageStart = now(); gap()
+                          } else if (elapsed() > 1500) {
+                              awaitingList = false
                           }
+                          return
                       }
                   }
-              }
+                  updateListLabels(rows)
 
-              // pastikan kita memang kat senarai (banyak username kelihatan), kalau tak tekan back
-              private fun listCheck(root: AccessibilityNodeInfo) {
-                  val names = ArrayList<Pair<String, AccessibilityNodeInfo>>()
-                  collect(root, names)
-                  if (names.size >= 3) { setStage(Stage.LIST); return }
-                  if (elapsed() < 1200) return                       // tunggu transisi siap dulu
-                  if (++backTries > 3) { setStage(Stage.LIST); return }
-                  performGlobalAction(GLOBAL_ACTION_BACK)
-                  stageStart = now(); pace()
-              }
-
-              private fun norm(s: String) = s.removePrefix("@").lowercase()
-
-              private fun scanList(root: AccessibilityNodeInfo) {
-                  val names = ArrayList<Pair<String, AccessibilityNodeInfo>>()
-                  collect(root, names)
-                  val cand = names.firstOrNull { (t, _) ->
-                      val u = norm(t)
-                      u !in done && (if (useList) u in pending else BotDetector.isBot(t))
+                  val cand = rows.firstOrNull {
+                      val u = norm(it.text)
+                      u !in done && (if (useList) u in pending else BotDetector.isBot(it.text))
                   }
                   if (cand != null) {
-                      val u = norm(cand.first)
+                      val u = norm(cand.text)
                       done.add(u)
-                      if (clickNode(cand.second)) {
-                          target = u; failedScrolls = 0
-                          setStatus("Buka @$u | blocked: $blocked" + if (useList) " | baki: ${pending.size}" else "")
-                          setStage(Stage.PROFILE); pace()
+                      if (clickNode(cand.node)) {
+                          target = u; targetRect = Rect(cand.r); failedScrolls = 0
+                          rowTapAt = now(); rowRetries = 0
+                          setStatus("Buka @$u" + tail())
+                          setStage(Stage.OPEN); gap()
                       }
                       return
                   }
+
                   // takde sasaran kat skrin: scroll macam orang, dan kesan hujung senarai
-                  val sig = names.joinToString(",") { it.first }
+                  val sig = rows.joinToString(",") { it.label }
                   if (sig == lastSig) failedScrolls++ else { failedScrolls = 0; lastSig = sig }
                   if (failedScrolls >= END_SCROLLS) {
                       stopRun(if (useList) "Siap (hujung senarai, ${pending.size} tak jumpa)" else "Siap (hujung senarai)")
                       return
                   }
-                  humanScroll(root)
-                  setStatus((if (failedScrolls > 0) "Tunggu load... " else "Cari... ") +
-                      "| blocked: $blocked" + if (useList) " | baki: ${pending.size}" else "")
+                  humanScroll(snap)
+                  setStatus((if (failedScrolls > 0) "Tunggu load... " else "Cari... ") + tail().removePrefix(" | "))
               }
 
-              // swipe sebenar dengan jarak/laju/kedudukan sikit-sikit rawak, bukan ACTION_SCROLL tepat
-              private fun humanScroll(root: AccessibilityNodeInfo) {
-                  val sc = ArrayList<AccessibilityNodeInfo>()
-                  scrollables(root, sc)
-                  val list = sc.maxByOrNull { val r = Rect(); it.getBoundsInScreen(r); r.width().toLong() * r.height() }
+              private fun updateListLabels(rows: List<Nd>) {
+                  val s = rows.map { it.label }.filter { it.length >= 4 && it !in STOP }
+                  if (s.size >= 3) { listLabels.clear(); listLabels.addAll(s) }
+              }
+
+              private fun looksLikeList(snap: List<Nd>): Boolean {
+                  if (listLabels.isEmpty()) return true
+                  val cur = snap.map { it.label }.toSet()
+                  val overlap = listLabels.count { it in cur }
+                  return overlap >= minOf(3, listLabels.size)
+              }
+
+              // swipe sebenar dengan jarak/laju/kedudukan sikit-sikit rawak
+              private fun humanScroll(snap: List<Nd>) {
+                  val list = snap.filter { it.node.isScrollable }.maxByOrNull { it.r.width().toLong() * it.r.height() }
                   val r = Rect()
-                  if (list != null) list.getBoundsInScreen(r)
+                  if (list != null) r.set(list.r)
                   else r.set(0, 0, resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
                   val h = r.height(); val w = r.width()
                   var ok = false
@@ -557,7 +657,7 @@ jobs:
                       val x = r.centerX() + Random.nextInt(-w / 8, w / 8 + 1)
                       val startY = r.top + (h * Random.nextDouble(0.70, 0.82)).toInt()
                       val endY = (startY - (h * Random.nextDouble(0.45, 0.68)).toInt()).coerceAtLeast(r.top + dp(24))
-                      dur = Random.nextLong(260, 520)
+                      dur = Random.nextLong(speed.swipeMin, speed.swipeMax + 1)
                       val p = Path().apply {
                           moveTo(x.toFloat(), startY.toFloat())
                           lineTo((x + Random.nextInt(-dp(10), dp(10) + 1)).toFloat(), endY.toFloat())
@@ -565,69 +665,180 @@ jobs:
                       val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, dur)).build()
                       ok = dispatchGesture(g, null, null)
                   }
-                  if (!ok) list?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
-                  nextDelay = dur + Random.nextLong(speed.minMs, speed.maxMs + 1)
+                  if (!ok) list?.node?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                  // tunggu swipe habis + senarai sempat render, lepas tu scan semula
+                  nextDelay = dur + Random.nextLong(speed.gapMin, speed.gapMax + 1) + 120L
               }
 
-              private fun openMenu(root: AccessibilityNodeInfo) {
-                  val more = findNode(root) { label(it) in MORE_DESCS }
-                  if (more != null && clickNode(more)) { setStage(Stage.MENU); pace() }
+              // ---------- OPEN (profil -> butang menu/share) ----------
+              private fun openStage(snap: List<Nd>) {
+                  if (hasMenu(snap)) { setStage(Stage.MENU); return }
+
+                  val op = findOpener(snap, elapsed() > 900)
+                  if (op != null) {
+                      if (lastActionAt == 0L || canRetry(snap, 1100L)) {
+                          press(op.node)
+                          markAction(snap)
+                          setStatus("Tekan menu/share @$target")
+                          gap()
+                      }
+                      return
+                  }
+                  // profil tak keluar-keluar & skrin masih senarai: baris tadi tak kena tekan, cuba tap betul-betul
+                  val tr = targetRect
+                  if (tr != null && rowRetries < 2 && now() - rowTapAt > 1800L && looksLikeList(snap)) {
+                      tapAt(tr.exactCenterX(), tr.exactCenterY())
+                      rowRetries++; rowTapAt = now(); gap()
+                  }
               }
 
-              private fun clickBlock(root: AccessibilityNodeInfo, first: Boolean) {
-                  if (!first && elapsed() < CONFIRM_WAIT_MS) return
-                  val all = ArrayList<AccessibilityNodeInfo>()
-                  collectBlock(root, all)
-                  // menu: ambil yang pertama. dialog confirm: ambil yang terakhir (paling atas)
-                  val node = if (first) all.firstOrNull() else all.lastOrNull()
-                  if (node != null && clickNode(node)) {
-                      pace()
-                      if (first) setStage(Stage.CONFIRM) else finishBlock()
-                  } else if (!first && elapsed() > 2500) {
-                      finishBlock()   // takde dialog confirm = dah siap
+              // ---------- MENU (cari Block dalam sheet) ----------
+              private fun menuStage(snap: List<Nd>) {
+                  val blocks = snap.filter { isBlockLabel(it.label) }
+                  if (blocks.isNotEmpty()) {
+                      val b = blocks.first()
+                      press(b.node)
+                      val rr = Rect(b.r)
+                      setStatus("Block (menu) @$target")
+                      setStage(Stage.CONFIRM)
+                      lastBlockRect = rr
+                      markAction(snap); gap()
+                      return
+                  }
+                  // Block belum nampak: baris menu boleh scroll mendatar. Swipe ikut baris "Report".
+                  val rep = snap.firstOrNull { it.label in REPORT_SET }
+                  if (rep != null && swipes < 6 && now() - lastSwipeAt > 600L) {
+                      swipes++; lastSwipeAt = now()
+                      var cur: AccessibilityNodeInfo? = rep.node
+                      var hops = 0
+                      var scrolled = false
+                      while (cur != null && hops < 8 && !scrolled) {
+                          if (cur.isScrollable && cur.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) scrolled = true
+                          cur = cur.parent; hops++
+                      }
+                      if (!scrolled) swipeRowLeft(rep.r.centerY())
+                      setStatus("Cari Block dalam menu... ($swipes)")
+                      gap()
+                  }
+              }
+
+              // ---------- CONFIRM (dialog) ----------
+              private fun confirmStage(snap: List<Nd>) {
+                  val blocks = snap.filter { isBlockLabel(it.label) }
+                  val lbr = lastBlockRect
+                  // butang Block pada dialog = yang BUKAN kat tempat item menu tadi
+                  val fresh = blocks.filter { lbr == null || !lbr.contains(it.r.centerX(), it.r.centerY()) }
+                  if (fresh.isNotEmpty()) {
+                      press(fresh.last().node)
+                      setStatus("Confirm Block @$target")
+                      setStage(Stage.VERIFY)
+                      markAction(snap); gap()
+                      return
+                  }
+                  if (blocks.isNotEmpty()) {
+                      // item menu masih kat tempat sama = tekan tadi tak jadi, ulang
+                      if (canRetry(snap, RETRY_MS)) { press(blocks.first().node); markAction(snap); gap() }
+                      return
+                  }
+                  // takde Block langsung: dialog belum keluar, atau TikTok terus block tanpa confirm
+                  if (blockedEvidence(snap) || elapsed() > 1600L) finishBlock()
+              }
+
+              // ---------- VERIFY ----------
+              private fun verifyStage(snap: List<Nd>) {
+                  if (elapsed() < 120L) return
+                  val blocks = snap.filter { isBlockLabel(it.label) }
+                  if (blockedEvidence(snap) || blocks.isEmpty()) { finishBlock(); return }
+                  if (verifyTries < 2 && canRetry(snap, RETRY_MS)) {
+                      verifyTries++
+                      press(blocks.last().node)
+                      markAction(snap); gap()
                   }
               }
 
               private fun finishBlock() {
-                  blocked++; sinceRest++
+                  blocked++; sinceRest++; stuckRow = 0
                   target?.let { u ->
                       if (useList) { pending.remove(u); Targets.appendDone(this, u) }
                   }
-                  setStatus("Blocked @$target | total: $blocked" + if (useList) " | baki: ${pending.size}" else "")
-                  setStage(Stage.RETURN)
+                  setStatus("Blocked @$target" + tail())
+                  setStage(Stage.BACK)
+              }
+
+              // ---------- BACK ----------
+              private fun backStage() {
+                  performGlobalAction(GLOBAL_ACTION_BACK)
+                  setStage(Stage.LIST); awaitingList = true
+                  gap()
+                  if (useList && pending.isEmpty()) { stopRun("Siap semua dalam list"); return }
+                  if (sinceRest >= speed.restEvery) {
+                      sinceRest = 0
+                      restUntil = now() + speed.restSec * 1000L
+                  }
+              }
+
+              // ---------- pengesan skrin ----------
+              private fun isBlockLabel(l: String): Boolean {
+                  if (l in BLOCK_SET) return true
+                  if (l.length > 14 || l.contains("?") || l.startsWith("blocked")) return false
+                  return l.startsWith("block") || l.startsWith("sekat") || l.startsWith("blokir")
+              }
+
+              private fun blockedEvidence(snap: List<Nd>) = snap.any {
+                  val l = it.label
+                  l.startsWith("unblock") || l.startsWith("blocked") || l.startsWith("disekat") ||
+                      l.startsWith("nyahsekat") || l.startsWith("nyah sekat") || l.startsWith("batal sekat")
+              }
+
+              private fun hasMenu(snap: List<Nd>) = snap.any { isBlockLabel(it.label) || it.label in REPORT_SET }
+
+              /**
+               * Cari butang menu/share kat bahagian atas profil.
+               * 1) label betul (share/kongsi/more...)  2) id view ada share/more/menu  3) (kalau dibenarkan)
+               * butang paling kanan di bar atas.
+               */
+              private fun findOpener(snap: List<Nd>, allowFallback: Boolean): Nd? {
+                  val dm = resources.displayMetrics
+                  val h = dm.heightPixels; val w = dm.widthPixels
+                  val byLabel = snap.filter { it.label in OPENER && it.r.centerY() < h * 0.28 }
+                  if (byLabel.isNotEmpty()) return byLabel.maxByOrNull { it.r.centerX() }
+                  val byId = snap.filter { n ->
+                      n.clickable && n.r.centerY() < h * 0.28 && ID_HINTS.any { n.id.contains(it) }
+                  }
+                  if (byId.isNotEmpty()) return byId.maxByOrNull { it.r.centerX() }
+                  if (!allowFallback) return null
+                  val bar = snap.filter { it.clickable && it.r.centerY() < h * 0.2 && it.r.width() < w * 0.3 }
+                  return bar.maxByOrNull { it.r.centerX() }
               }
 
               // ---------- helpers ----------
-              private fun label(n: AccessibilityNodeInfo): String =
-                  (n.text ?: n.contentDescription)?.toString()?.trim()?.lowercase() ?: ""
+              private fun norm(s: String) = s.removePrefix("@").lowercase()
 
-              private fun collect(n: AccessibilityNodeInfo?, out: MutableList<Pair<String, AccessibilityNodeInfo>>) {
-                  if (n == null) return
-                  val t = n.text?.toString()
-                  if (!t.isNullOrBlank() && n.isVisibleToUser && BotDetector.looksLikeUsername(t)) out.add(t to n)
-                  for (i in 0 until n.childCount) collect(n.getChild(i), out)
+              private fun snapshot(root: AccessibilityNodeInfo): ArrayList<Nd> {
+                  val out = ArrayList<Nd>()
+                  walk(root, out, 0)
+                  return out
               }
 
-              private fun collectBlock(n: AccessibilityNodeInfo?, out: MutableList<AccessibilityNodeInfo>) {
-                  if (n == null) return
+              private fun walk(n: AccessibilityNodeInfo?, out: ArrayList<Nd>, d: Int) {
+                  if (n == null || d > 45) return
                   if (n.isVisibleToUser) {
-                      val l = label(n)
-                      if (l.isNotEmpty() && l.length <= 20 && BLOCK_WORDS.any { l.startsWith(it) }) out.add(n)
+                      val txt = n.text?.toString()?.trim() ?: ""
+                      val desc = n.contentDescription?.toString()?.trim() ?: ""
+                      val label = (if (txt.isNotEmpty()) txt else desc).lowercase()
+                      val r = Rect(); n.getBoundsInScreen(r)
+                      if (!r.isEmpty && (label.isNotEmpty() || n.isClickable || n.isScrollable)) {
+                          out.add(Nd(label, txt, n.viewIdResourceName?.lowercase() ?: "", n.isClickable, r, n))
+                      }
                   }
-                  for (i in 0 until n.childCount) collectBlock(n.getChild(i), out)
+                  for (i in 0 until n.childCount) walk(n.getChild(i), out, d + 1)
               }
 
-              private fun scrollables(n: AccessibilityNodeInfo?, out: MutableList<AccessibilityNodeInfo>) {
-                  if (n == null) return
-                  if (n.isVisibleToUser && n.isScrollable) out.add(n)
-                  for (i in 0 until n.childCount) scrollables(n.getChild(i), out)
-              }
-
-              private fun findNode(n: AccessibilityNodeInfo?, pred: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
-                  if (n == null) return null
-                  if (n.isVisibleToUser && pred(n)) return n
-                  for (i in 0 until n.childCount) findNode(n.getChild(i), pred)?.let { return it }
-                  return null
+              /** Tekan pertama guna ACTION_CLICK; tekan ulang (skrin tak berubah) guna tap gesture betul-betul. */
+              private fun press(n: AccessibilityNodeInfo): Boolean {
+                  val useGesture = actionTries >= 1
+                  actionTries++
+                  return if (useGesture) tapNode(n) else clickNode(n)
               }
 
               private fun clickNode(n: AccessibilityNodeInfo): Boolean {
@@ -637,17 +848,52 @@ jobs:
                       if (cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
                       cur = cur.parent; hops++
                   }
+                  return tapNode(n)
+              }
+
+              private fun tapNode(n: AccessibilityNodeInfo): Boolean {
                   val r = Rect(); n.getBoundsInScreen(r)
-                  if (r.isEmpty) return false
-                  val p = Path().apply { moveTo(r.exactCenterX(), r.exactCenterY()) }
-                  val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, 60)).build()
+                  return !r.isEmpty && tapAt(r.exactCenterX(), r.exactCenterY())
+              }
+
+              private fun tapAt(x: Float, y: Float): Boolean {
+                  val p = Path().apply { moveTo(x, y) }
+                  val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, 50)).build()
                   return dispatchGesture(g, null, null)
               }
 
-              private fun dump(n: AccessibilityNodeInfo?, d: Int) {
-                  if (n == null) return
-                  Log.d(TAG, " ".repeat(d) + "${n.className} id=${n.viewIdResourceName} t=${n.text} d=${n.contentDescription} click=${n.isClickable}")
-                  for (i in 0 until n.childCount) dump(n.getChild(i), d + 1)
+              private fun swipeRowLeft(y: Int) {
+                  val w = resources.displayMetrics.widthPixels
+                  val p = Path().apply { moveTo(w * 0.85f, y.toFloat()); lineTo(w * 0.15f, y.toFloat()) }
+                  val g = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(p, 0, Random.nextLong(160, 260))).build()
+                  dispatchGesture(g, null, null)
+              }
+
+              // salin tree skrin ke clipboard supaya senang paste kat Claude kalau ada yang tak kena
+              private fun copyTree(note: String) {
+                  val sb = StringBuilder("# $note\n")
+                  dumpTo(rootInActiveWindow, 0, sb)
+                  val text = if (sb.length > 30000) sb.substring(0, 30000) else sb.toString()
+                  runCatching {
+                      val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                      cm.setPrimaryClip(ClipData.newPlainText("ttbb-tree", text))
+                  }
+                  Log.d(TAG, text)
+              }
+
+              private fun dumpTo(n: AccessibilityNodeInfo?, d: Int, sb: StringBuilder) {
+                  if (n == null || d > 45 || sb.length > 30000) return
+                  val r = Rect(); n.getBoundsInScreen(r)
+                  sb.append(" ".repeat(d))
+                      .append(n.className?.toString()?.substringAfterLast('.')).append(" id=")
+                      .append(n.viewIdResourceName?.substringAfter('/'))
+                      .append(" t=").append(n.text?.toString()?.take(40))
+                      .append(" d=").append(n.contentDescription?.toString()?.take(40))
+                      .append(" c=").append(n.isClickable).append(" s=").append(n.isScrollable)
+                      .append(" v=").append(n.isVisibleToUser)
+                      .append(" [").append(r.left).append(',').append(r.top).append(',').append(r.right).append(',').append(r.bottom).append("]\n")
+                  for (i in 0 until n.childCount) dumpTo(n.getChild(i), d + 1, sb)
               }
           }
           TTBB_EOF
@@ -688,7 +934,7 @@ jobs:
                           "2. Buka Accessibility, cari 'TT Bot Blocker', hidupkan.\n" +
                           "3. (Pilihan) Upload list username .txt kat bawah. Satu @username satu baris, baris # diabaikan.\n" +
                           "4. Buka TikTok, pergi senarai Followers kau.\n" +
-                          "5. Popup kecil keluar. Pilih speed, pilih mod List atau Auto-detect, tekan Start.\n" +
+                          "5. Popup kecil keluar. Pilih Laju atau Turbo, pilih mod List atau Auto-detect, tekan Start.\n" +
                           "6. Tekan Stop bila-bila masa. Progress list disimpan, boleh sambung lepas ni."
                   }
                   val b1 = Button(this).apply {
