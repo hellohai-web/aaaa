@@ -253,6 +253,7 @@ jobs:
                   private const val TAG = "TTBB"
                   // TikTok global + versi Asia (Malaysia guna trill)
                   private val TIKTOK = setOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill")
+                  private val SHARE_WORDS = listOf("share", "kongsi", "bagikan")
                   private val MORE_DESCS = setOf("more", "more options", "lagi", "pilihan", "options", "menu")
                   private val BLOCK_WORDS = listOf("block", "sekat")
               }
@@ -402,7 +403,7 @@ jobs:
                   if (root.packageName?.toString() !in TIKTOK) { setStatus("Buka TikTok > Followers"); return }
                   stageTicks++
 
-                  if (stage != Stage.LIST && stage != Stage.LIST_CHECK && stageTicks > 4) {
+                  if (stage != Stage.LIST && stage != Stage.LIST_CHECK && stageTicks > (if (stage == Stage.MENU) 8 else 5)) {
                       setStatus("Skip @$target (tersangkut)")
                       performGlobalAction(GLOBAL_ACTION_BACK)
                       setStage(Stage.LIST_CHECK); return
@@ -445,15 +446,47 @@ jobs:
                   val list = findNode(root) { it.isScrollable }
                   if (list?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) == true) {
                       failedScrolls = 0
-                      setStatus("Scan... | blocked: $blocked")
+                      setStatus("Scan: ${names.size} nama, ${names.count { BotDetector.isBot(it.first) }} bot | blocked: $blocked")
                   } else if (++failedScrolls >= 3) {
                       stopRun("Siap (hujung senarai)")
                   }
               }
 
               private fun openMenu(root: AccessibilityNodeInfo) {
-                  val more = findNode(root) { label(it) in MORE_DESCS }
-                  if (more != null && clickNode(more)) setStage(Stage.MENU)
+                  val topLimit = resources.displayMetrics.heightPixels * 0.25
+                  val r = Rect()
+                  // 1) butang Share (atau ...) kat bahagian atas profil
+                  var btn = findNode(root) { n ->
+                      val l = label(n)
+                      n.getBoundsInScreen(r)
+                      r.top < topLimit && l.length <= 30 &&
+                          (SHARE_WORDS.any { l.contains(it) } || l in MORE_DESCS)
+                  }
+                  // 2) fallback: ikon boleh-klik paling kanan kat atas skrin
+                  if (btn == null && stageTicks >= 2) btn = rightmostTopButton(root, topLimit)
+                  if (btn != null && clickNode(btn)) {
+                      setStatus("@$target: buka menu share")
+                      setStage(Stage.MENU)
+                  } else {
+                      setStatus("@$target: cari butang share...")
+                  }
+              }
+
+              private fun rightmostTopButton(root: AccessibilityNodeInfo, topLimit: Double): AccessibilityNodeInfo? {
+                  var best: AccessibilityNodeInfo? = null
+                  var bestRight = -1
+                  val r = Rect()
+                  fun walk(n: AccessibilityNodeInfo?) {
+                      if (n == null) return
+                      n.getBoundsInScreen(r)
+                      if (n.isVisibleToUser && n.isClickable && r.top < topLimit &&
+                          r.width() < dp(120) && r.height() < dp(120) && r.right > bestRight) {
+                          best = n; bestRight = r.right
+                      }
+                      for (i in 0 until n.childCount) walk(n.getChild(i))
+                  }
+                  walk(root)
+                  return best
               }
 
               private fun clickBlock(root: AccessibilityNodeInfo, first: Boolean) {
@@ -465,7 +498,36 @@ jobs:
                       if (first) setStage(Stage.CONFIRM) else finishBlock()
                   } else if (!first) {
                       finishBlock()   // takde dialog confirm = dah siap
+                  } else {
+                      // Block mungkin tersorok dalam baris share yang boleh scroll ke kanan
+                      val sheet = findLowestScrollable(root)
+                      if (sheet?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) != true) swipeLeft()
+                      setStatus("@$target: cari Block...")
                   }
+              }
+
+              private fun findLowestScrollable(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+                  var best: AccessibilityNodeInfo? = null
+                  var bestTop = -1
+                  val r = Rect()
+                  fun walk(n: AccessibilityNodeInfo?) {
+                      if (n == null) return
+                      n.getBoundsInScreen(r)
+                      if (n.isVisibleToUser && n.isScrollable && r.top > bestTop) { best = n; bestTop = r.top }
+                      for (i in 0 until n.childCount) walk(n.getChild(i))
+                  }
+                  walk(root)
+                  return best
+              }
+
+              private fun swipeLeft() {
+                  val w = resources.displayMetrics.widthPixels
+                  val h = resources.displayMetrics.heightPixels
+                  val p = Path().apply { moveTo(w * 0.85f, h * 0.85f); lineTo(w * 0.15f, h * 0.85f) }
+                  dispatchGesture(
+                      GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, 300)).build(),
+                      null, null
+                  )
               }
 
               private fun finishBlock() {
