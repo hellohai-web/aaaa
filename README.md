@@ -5,3 +5,8 @@ Buka folder ni dalam Android Studio (Open > pilih folder TTBotBlocker), tunggu G
 - Kalau selector TikTok tak match (UI dia selalu berubah), tekan butang "Log" kat popup, buka Logcat tag TTBB,
   tengok desc/text butang "..." dan "Block", lepas tu update MORE_DESCS / BLOCK_WORDS dalam BotBlockerService.kt.
 - Heuristik bot ada dalam BotDetector.kt.
+
+## v0.2.0
+- Upload list username (.txt) kat app. Satu @username satu baris, baris `#` diabaikan. Progress disimpan, boleh sambung.
+- Mod List: scroll senarai Followers macam orang (swipe rawak), cari nama dalam list, buka profil, block.
+- Mod Turbo, rehat automatik tiap N akaun, skrin kekal hidup, tunggu butang keluar (poll) bukan tunggu buta.
