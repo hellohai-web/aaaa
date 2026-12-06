@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "com.ttbotblocker"
-    compileSdk = 36   // kalau Android Studio ada API 37 (Android 17), naikkan nombor ni
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.ttbotblocker"
