@@ -323,6 +323,7 @@ jobs:
                   private const val MAX_RECOVER = 4         // berapa kali boleh buka semula TikTok sebelum berhenti
                   private const val MAX_BACKS = 6           // berapa kali Back bila tersesat sebelum berhenti
                   private const val NOTI_PAUSE_MS = 3500L   // berhenti tap sekejap bila ada notifikasi masuk
+                  private val EDIT_PROFILE = setOf("edit profile", "edit profil", "sunting profil", "ubah profil")
                   private val ROW_MORE = setOf("more", "more options", "more actions", "options", "menu", "lagi", "pilihan")
               }
 
@@ -369,6 +370,11 @@ jobs:
               private var scrollDir = 1                   // 1 = ke bawah, -1 = ke atas (pass patah balik)
               private var wrapped = false
               private val skipped = HashSet<String>()     // sempat tekan tapi tak siap (tersangkut / tak pasti)
+              private var navTries = 0
+              private var profileTabTries = 0
+              private var lastNavAt = 0L
+              private var marker: View? = null            // bulatan 'clicker' yang user letak kat Followers
+              private var navBtn: Button? = null
 
               private var sinceRest = 0
               private var stuckRow = 0
@@ -418,6 +424,7 @@ jobs:
                   running = false
                   handler.removeCallbacksAndMessages(null)
                   panel?.let { runCatching { wm.removeView(it) } }
+                  marker?.let { runCatching { wm.removeView(it) } }
                   super.onDestroy()
               }
 
@@ -481,6 +488,10 @@ jobs:
                   })
                   ctrlRow3.addView(smallBtn("Salin tak jumpa") { copyNotFound() })
                   root.addView(statusView); root.addView(speedRow); root.addView(ctrlRow); root.addView(ctrlRow2); root.addView(ctrlRow3)
+                  val ctrlRow4 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  navBtn = smallBtn("Set klik Followers") { if (running) setStatus("Stop dulu, baru set klik") else toggleMarker() }
+                  ctrlRow4.addView(navBtn)
+                  root.addView(ctrlRow4)
                   refreshSpeedBtns(); refreshMode()
 
                   val lp = WindowManager.LayoutParams(
@@ -642,6 +653,12 @@ jobs:
               // ---------- LIST ----------
               private fun scanList(snap: List<Nd>) {
                   val rows = snap.filter { it.text.isNotBlank() && BotDetector.looksLikeUsername(it.text) }
+
+                  // belajar rupa baris senarai Followers dari awal (id view username), supaya tersesat boleh dikesan terus
+                  if (listRowId.isEmpty() && rows.size >= 3) {
+                      val best = rows.filter { it.id.isNotEmpty() }.groupBy { it.id }.maxByOrNull { it.value.size }
+                      if (best != null && best.value.size >= 3) listRowId = best.key
+                  }
 
                   if (awaitingList) {
                       if (looksLikeList(snap)) {
@@ -941,23 +958,112 @@ jobs:
                   }.minByOrNull { Math.abs(it.r.centerY() - mid) }
               }
 
-              /** Dalam LIST tapi skrin bukan senarai Followers (contoh: tersentuh notifikasi follow): Back sampai balik. */
+              /** Dalam LIST tapi skrin bukan senarai Followers (tersentuh benda lain): pulih sendiri sampai balik ke senarai. */
               private fun onTrack(snap: List<Nd>): Boolean {
                   if (listRowId.isEmpty()) return true
-                  if (isListScreen(snap)) { offSince = 0L; offBacks = 0; return true }
+                  if (isListScreen(snap)) {
+                      if (offSince != 0L) { failedScrolls = 0; lastSig = "" }   // senarai mungkin dah reset ke atas
+                      offSince = 0L; offBacks = 0; navTries = 0; profileTabTries = 0
+                      return true
+                  }
                   val t = now()
                   if (offSince == 0L) { offSince = t; return false }
-                  if (t - offSince < 2500L) return false     // tunggu 2.5s dulu (skrin mungkin lambat load)
+                  if (t - offSince < 900L || t - lastNavAt < 1300L) return false   // bagi masa skrin berubah
+                  lastNavAt = t
+                  if (navigateToFollowers(snap)) { gap(); return false }
                   offBacks++
                   if (offBacks > MAX_BACKS) {
-                      stopRun("Berhenti: tak jumpa balik senarai Followers. Progress disimpan, buka senarai dan tekan Start")
+                      stopRun("Berhenti: tak jumpa balik senarai Followers. Progress disimpan. Buka senarai dan tekan Start (atau guna Set klik Followers)")
                       return false
                   }
                   performGlobalAction(GLOBAL_ACTION_BACK)
                   setStatus("Bukan senarai Followers, Back ($offBacks)" + tail())
-                  offSince = t
                   gap()
                   return false
+              }
+
+              /**
+               * Tersesat: cuba masuk semula ke senarai Followers.
+               * 1) kat profil sendiri (ada butang Edit profile): tekan tulisan Followers, atau titik 'clicker' yang user simpan
+               * 2) kat skrin lain yang ada tab Profile kat bawah: tekan tab Profile
+               * Selain tu return false (pemanggil tekan Back).
+               */
+              private fun navigateToFollowers(snap: List<Nd>): Boolean {
+                  val dm = resources.displayMetrics
+                  if (snap.any { it.label in EDIT_PROFILE }) {
+                      if (navTries >= 4) return false
+                      navTries++
+                      val fl = snap.firstOrNull {
+                          it.label == "followers" || it.label == "pengikut" || it.label.endsWith(" followers") || it.label.endsWith(" pengikut")
+                      }
+                      val p = getSharedPreferences("cfg", MODE_PRIVATE)
+                      val nx = p.getInt("navX", -1); val ny = p.getInt("navY", -1)
+                      if (fl != null && (navTries <= 2 || nx < 0)) {
+                          clickNode(fl.node)
+                          setStatus("Buka senarai Followers... ($navTries)" + tail())
+                          return true
+                      }
+                      if (nx >= 0 && ny >= 0) {
+                          tapAt(nx.toFloat(), ny.toFloat())
+                          setStatus("Klik titik Followers... ($navTries)" + tail())
+                          return true
+                      }
+                      return false
+                  }
+                  val tab = snap.firstOrNull {
+                      (it.label == "profile" || it.label == "profil") && it.r.centerY() > dm.heightPixels * 0.85f
+                  }
+                  if (tab != null && profileTabTries < 3) {
+                      profileTabTries++
+                      clickNode(tab.node)
+                      setStatus("Buka profil sendiri... ($profileTabTries)" + tail())
+                      return true
+                  }
+                  return false
+              }
+
+              /** Letak/simpan 'clicker': user seret bulatan ke tulisan Followers kat profil sendiri, tekan butang semula untuk simpan. */
+              private fun toggleMarker() {
+                  val m = marker
+                  if (m == null) {
+                      val v = View(this)
+                      v.background = GradientDrawable().apply {
+                          shape = GradientDrawable.OVAL
+                          setColor(Color.argb(120, 254, 44, 85))
+                          setStroke(dp(3), Color.WHITE)
+                      }
+                      val size = dp(48)
+                      val lp = WindowManager.LayoutParams(
+                          size, size,
+                          WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
+                      ).apply { gravity = Gravity.TOP or Gravity.START; x = dp(150); y = dp(300) }
+                      var sx = 0f; var sy = 0f; var ox = 0; var oy = 0
+                      v.setOnTouchListener { _, ev ->
+                          when (ev.action) {
+                              MotionEvent.ACTION_DOWN -> { sx = ev.rawX; sy = ev.rawY; ox = lp.x; oy = lp.y; true }
+                              MotionEvent.ACTION_MOVE -> {
+                                  lp.x = ox + (ev.rawX - sx).toInt(); lp.y = oy + (ev.rawY - sy).toInt()
+                                  wm.updateViewLayout(v, lp); true
+                              }
+                              else -> false
+                          }
+                      }
+                      wm.addView(v, lp)
+                      marker = v
+                      navBtn?.text = "Simpan klik"
+                      setStatus("Buka profil sendiri, seret bulatan ke tulisan Followers, lepas tu tekan Simpan klik")
+                  } else {
+                      val loc = IntArray(2)
+                      m.getLocationOnScreen(loc)
+                      val cx = loc[0] + m.width / 2
+                      val cy = loc[1] + m.height / 2
+                      getSharedPreferences("cfg", MODE_PRIVATE).edit().putInt("navX", cx).putInt("navY", cy).apply()
+                      runCatching { wm.removeView(m) }
+                      marker = null
+                      navBtn?.text = "Set klik Followers"
+                      setStatus("Klik Followers disimpan ($cx,$cy)")
+                  }
               }
 
               /** TikTok tak ada kat depan (keluar app / notifikasi / panggilan): tunggu, lepas tu buka semula. */
